@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Must match the name of your Worker in the Cloudflare dashboard.
+  "name": "chatty",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "./web", "binding": "ASSETS" },
+  "durable_objects": { "bindings": [{ "name": "CHATTY", "class_name": "Chatty" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Chatty"] }],
+  "observability": { "enabled": true }
+}

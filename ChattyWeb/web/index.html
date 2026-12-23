@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Chatty is a free place to talk with your people by text, voice and video, right in the browser.">
+<title>Chatty</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23f0713c' d='M4 5h24v17H14l-7 6v-6H4z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+
+<svg id="icons" aria-hidden="true">
+  <symbol id="i-chat" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 4h18v13h-9l-5 4v-4H3z"/></symbol>
+  <symbol id="i-friend" viewBox="0 0 24 24"><circle cx="13.500" cy="7" r="3.500" fill="currentColor"/><path fill="currentColor" d="M8 20v-3.500c0-2.500 2-4 5.500-4s5.500 1.500 5.500 4V20z"/><path d="M4.500 5v5c0 2.500 1.500 4 4 5" stroke-width="3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 24 24"><path d="M12 5v.01M12 12v.01M12 19v.01" stroke-width="4"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M10 4 8 20M16 4l-2 16M5 9h15M4 15h15"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path fill="currentColor" d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16 9a4 4 0 0 1 0 6M18.500 6a8 8 0 0 1 0 12"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><path d="M8 11V8a4 4 0 0 1 8 0v3"/><rect x="5" y="11" width="14" height="9" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+  <symbol id="i-mic-off" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 3l16 18"/></symbol>
+  <symbol id="i-ears" viewBox="0 0 24 24"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="5" height="7" rx="2" fill="currentColor"/><rect x="16" y="14" width="5" height="7" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-ears-off" viewBox="0 0 24 24"><path d="M4 15v-3a8 8 0 0 1 16 0v3M4 3l16 18"/><rect x="3" y="14" width="5" height="7" rx="2" fill="currentColor"/><rect x="16" y="14" width="5" height="7" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.500"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.600 5.600l2.200 2.200M16.200 16.200l2.200 2.200M18.400 5.600l-2.200 2.200M7.800 16.200l-2.200 2.200"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="2" fill="currentColor"/><path fill="currentColor" d="m15 11 6-4v10l-6-4z"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 14V8M9.500 10 12 7.500 14.500 10"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><path fill="currentColor" d="M6 3h3l2 5-2.500 1.800a12 12 0 0 0 5.700 5.700L16 13l5 2v3a3 3 0 0 1-3 3A15 15 0 0 1 3 6a3 3 0 0 1 3-3z"/></symbol>
+  <symbol id="i-hang" viewBox="0 0 24 24"><g transform="rotate(135 12 12)"><path fill="currentColor" d="M6 3h3l2 5-2.500 1.800a12 12 0 0 0 5.700 5.700L16 13l5 2v3a3 3 0 0 1-3 3A15 15 0 0 1 3 6a3 3 0 0 1 3-3z"/></g></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.500" fill="currentColor"/><path fill="currentColor" d="M2 20c0-4 3-6 7-6s7 2 7 6z"/><path d="M16 5a3.500 3.500 0 0 1 0 6.500M18 14.500c2.500.700 4 2.500 4 5.500"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="m16 8-2.500 5.500L8 16l2.500-5.500z"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m4 20 1-4L16 5l3 3L8 19z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></symbol>
+  <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14c1 2 2.500 3 4 3s3-1 4-3M9 9v1M15 9v1"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path fill="currentColor" d="m3 4 18 8-18 8 3-8z"/></symbol>
+  <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+</svg>
+
+<!-- Log in or sign up: always the first thing anyone sees -->
+<main id="auth" hidden>
+  <p class="logo"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg> Chatty</p>
+  <form id="auth-form">
+    <h1 id="auth-title"></h1>
+    <p id="auth-text"></p>
+    <label>Username
+      <input name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="2" maxlength="24">
+    </label>
+    <label>Password
+      <input name="password" type="password" required minlength="8" maxlength="128">
+    </label>
+    <label id="auth-again">Password again
+      <input name="again" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+    </label>
+    <p class="hint" id="auth-hint">At least 8 characters. There's no password reset yet, so save it somewhere safe.</p>
+    <p class="error" id="auth-error" role="alert"></p>
+    <button class="primary" id="auth-submit"></button>
+    <p class="hint"><span id="auth-ask"></span> <button type="button" class="link" id="auth-switch"></button></p>
+  </form>
+</main>
+
+<!-- The app -->
+<div id="app" hidden>
+  <aside id="side" aria-label="Servers and channels">
+    <nav id="rail" aria-label="Servers"></nav>
+    <div id="panel">
+      <header id="panel-top"></header>
+      <nav id="tree" aria-label="Channels and conversations"></nav>
+      <section id="call" aria-label="Current call" hidden>
+        <div class="call-top">
+          <div><strong>Voice connected</strong><button id="call-where" class="link"></button></div>
+          <button type="button" class="icon-button danger" id="call-leave" title="Leave call" aria-label="Leave call"><svg class="icon" aria-hidden="true"><use href="#i-hang"/></svg></button>
+        </div>
+        <div class="call-buttons">
+          <button type="button" class="icon-button" id="call-cam" title="Turn on camera" aria-label="Turn on camera"><svg class="icon" aria-hidden="true"><use href="#i-camera"/></svg></button>
+          <button type="button" class="icon-button" id="call-screen" title="Share your screen" aria-label="Share your screen"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg></button>
+        </div>
+      </section>
+      <footer id="self">
+        <div id="self-who"></div>
+        <button type="button" class="icon-button" id="self-mic" title="Mute" aria-label="Mute"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg></button>
+        <button type="button" class="icon-button" id="self-ears" title="Deafen" aria-label="Deafen"><svg class="icon" aria-hidden="true"><use href="#i-ears"/></svg></button>
+        <button type="button" class="icon-button" id="self-gear" title="Your account" aria-label="Your account"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
+      </footer>
+    </div>
+  </aside>
+
+  <main id="room">
+    <p id="offline" role="status" hidden>Connection lost. Reconnecting…</p>
+    <header id="room-top">
+      <button type="button" class="icon-button narrow-only" id="show-side" title="Menu" aria-label="Menu"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <span id="room-icon"></span>
+      <h1 id="room-name"></h1>
+      <div id="friend-tabs" role="group" aria-label="Friends" hidden>
+        <button data-tab="online">Online</button>
+        <button data-tab="all">All</button>
+        <button data-tab="pending">Pending <span class="number" id="pending-count" hidden></span></button>
+        <button data-tab="add" class="primary">Add friend</button>
+      </div>
+      <div id="room-actions"></div>
+    </header>
+    <section id="stage" aria-label="People in this call" hidden></section>
+    <section id="friends" aria-label="Friends" hidden>
+      <form id="friend-form">
+        <h2>Add friend</h2>
+        <label for="friend-name">Type your friend's exact username. Capital letters don't matter.</label>
+        <div class="field">
+          <input id="friend-name" name="name" required maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Their username">
+          <button class="primary">Send friend request</button>
+        </div>
+        <p id="friend-result" role="status"></p>
+      </form>
+      <label id="friend-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="friend-query" placeholder="Search" aria-label="Search friends"></label>
+      <div id="friend-list"></div>
+    </section>
+    <div id="log" role="log" aria-live="polite" tabindex="0"></div>
+    <form id="composer" hidden>
+      <div id="emoji" hidden></div>
+      <textarea id="draft" rows="1" maxlength="2000" aria-label="Message"></textarea>
+      <button type="button" class="icon-button" id="emoji-button" title="Emoji" aria-label="Emoji"><svg class="icon" aria-hidden="true"><use href="#i-smile"/></svg></button>
+      <button class="icon-button" title="Send" aria-label="Send"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
+    </form>
+    <p id="typing" aria-live="off"></p>
+  </main>
+
+  <aside id="active" aria-label="Active now" hidden>
+    <h2>Active now</h2>
+    <div id="active-list"></div>
+  </aside>
+  <aside id="people" aria-label="People" hidden></aside>
+</div>
+
+<div id="scrim" hidden></div>
+<div id="toast" role="status" hidden></div>
+<div id="sound" hidden></div>
+
+<!-- Dialogs -->
+<dialog id="d-me">
+  <h2 id="me-name"></h2>
+  <p class="hint">People can message you with this username.</p>
+  <div class="row"><button class="danger" id="sign-out">Log out</button><button data-close>Close</button></div>
+</dialog>
+
+<dialog id="d-add">
+  <form method="dialog" data-do="join">
+    <h2>Join with an invite</h2>
+    <label>Invite link or code <input name="invite" required maxlength="200" placeholder="Paste it here"></label>
+    <p class="error" role="alert"></p>
+    <button class="primary">Join server</button>
+  </form>
+  <form method="dialog" data-do="create" class="split">
+    <h2>Or create your own</h2>
+    <label>Server name <input name="name" required maxlength="50"></label>
+    <label class="check"><input type="checkbox" name="public"> Public: anyone can find and join it</label>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="primary">Create server</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="d-browse" class="wide">
+  <form method="dialog" data-do="browse">
+    <h2>Public servers</h2>
+    <div class="row"><input name="q" type="search" aria-label="Search public servers" placeholder="Search by name or topic"><button>Search</button></div>
+    <p class="error" role="alert"></p>
+  </form>
+  <div id="browse-list"></div>
+  <button data-close>Close</button>
+</dialog>
+
+<dialog id="d-dm">
+  <form method="dialog" data-do="dm">
+    <h2>New message</h2>
+    <label>Usernames <input name="names" required autocapitalize="none" spellcheck="false" placeholder="sam, alex"></label>
+    <p class="hint">Enter one name for a private chat, or up to nine separated by commas for a group.</p>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="primary">Start chat</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="d-channel">
+  <form method="dialog" data-do="channel">
+    <h2 id="channel-title">New channel</h2>
+    <label>Name <input name="name" required maxlength="40"></label>
+    <label id="channel-kind">Type
+      <select name="kind"><option value="text">Text</option><option value="voice">Voice and video</option></select>
+    </label>
+    <label>Who can see it <select name="role"></select></label>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="primary">Save channel</button><button type="button" data-close>Cancel</button><button type="button" class="danger" id="channel-delete">Delete channel</button></div>
+  </form>
+</dialog>
+
+<dialog id="d-member">
+  <h2 id="member-name"></h2>
+  <div id="member-body"></div>
+  <p class="error" role="alert"></p>
+  <button data-close>Close</button>
+</dialog>
+
+<dialog id="d-server" class="wide">
+  <h2 id="server-title"></h2>
+  <div id="server-body"></div>
+  <p class="error" role="alert"></p>
+  <button data-close>Close</button>
+</dialog>
+
+<dialog id="d-confirm">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="row"><button class="danger" value="yes" id="confirm-yes"></button><button value="no" autofocus>Cancel</button></div>
+  </form>
+</dialog>
+
+<noscript>Chatty needs JavaScript for live messages and calls.</noscript>
+</body>
+</html>

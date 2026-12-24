@@ -734,6 +734,26 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     for (const [to, event] of events) to.send(event);
   }
 
+  /** Passes call sound to people in the same call whose direct link is closed. */
+  function relaySound(c, message) {
+    const count = message.byteLength && new DataView(message).getUint8(0);
+    const start = 1 + count * 8;
+    if (!count || count > 9 || message.byteLength < start || message.byteLength > start + 1500) return;
+    const second = Math.floor(Date.now() / 1000);
+    if (c.second !== second) { c.second = second; c.pieces = 0; }
+    if (++c.pieces > 40) return;
+    const room = voice.get(roomOf(c.id));
+    if (!room) return;
+    const out = new Uint8Array(8 + message.byteLength - start);
+    new DataView(out.buffer).setFloat64(0, c.id);
+    out.set(new Uint8Array(message, start), 8);
+    const view = new DataView(message);
+    for (let i = 0; i < count; i++) {
+      const to = view.getFloat64(1 + i * 8);
+      if (to !== c.id && room.some((s) => s.conn === to)) conns.get(to)?.write(out.buffer);
+    }
+  }
+
   // ---- accounts ------------------------------------------------------------
 
   const fingerprint = (token) => createHash("sha256").update(token).digest("hex");
@@ -839,5 +859,5 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     return startSession(request, found.id);
   }
 
-  return { api, userOf, sameSite, connect, disconnect, message, save, restore };
+  return { api, userOf, sameSite, connect, disconnect, message, relaySound, save, restore };
 }

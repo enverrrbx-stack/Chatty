@@ -56,8 +56,8 @@ export class Chatty extends DurableObject {
   }
 
   writer(ws) {
-    return (text) => {
-      try { ws.send(text); } catch { /* already closed */ }
+    return (data) => {
+      try { ws.send(data); } catch { /* already closed */ }
     };
   }
 
@@ -97,6 +97,10 @@ export class Chatty extends DurableObject {
 
   webSocketMessage(ws, message) {
     const person = this.people.get(ws);
+    if (person && message instanceof ArrayBuffer) {
+      person.seen = Date.now();
+      return this.chat.relaySound(person, message);
+    }
     if (!person || typeof message !== "string" || message.length > 131072) return ws.close(1008, "Bad message");
     person.seen = Date.now();
     this.sweep();

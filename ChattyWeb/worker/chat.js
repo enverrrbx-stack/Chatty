@@ -144,7 +144,9 @@ const MAX_PICTURE = 1500000;       // bytes
 const MAX_DATABASE = 900000000;    // Cloudflare's free plan stops at 1 GB
 
 const SESSION_DAYS = 30;
-const ALL = 127, OWNER = 128; // keep the permission bits in step with web/app.js
+// Keep the permission bits in step with web/app.js. Roles can only give GIVABLE
+// (manage server, manage channels). Moderation and roles belong to the owner.
+const ALL = 127, OWNER = 128, GIVABLE = 1 | 2;
 
 /** A problem the person can act on. Its message is shown to them. */
 class Oops extends Error {}
@@ -229,16 +231,16 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
   function perms(sid, user) {
     const row = one("SELECT s.owner_id FROM servers s JOIN members m ON m.server_id=s.id WHERE s.id=?1 AND m.user_id=?2", sid, user) ?? no("That person isn't in this server.");
     if (row.owner_id === user) return ALL | OWNER;
-    return rows("SELECT r.perms FROM member_roles mr JOIN roles r ON r.id=mr.role_id WHERE mr.server_id=?1 AND mr.user_id=?2", sid, user).reduce((sum, r) => sum | r.perms, 0) & ALL;
+    return rows("SELECT r.perms FROM member_roles mr JOIN roles r ON r.id=mr.role_id WHERE mr.server_id=?1 AND mr.user_id=?2", sid, user).reduce((sum, r) => sum | r.perms, 0) & GIVABLE;
   }
   function need(sid, user, bit) {
     const p = perms(sid, user);
-    return p & bit ? p : no("Your roles don't allow that here.");
+    return p & bit ? p : no(bit & GIVABLE ? "Your roles don't allow that here." : "Only the server's owner can do that.");
   }
-  function canTarget(sid, mine, target) {
-    const theirs = perms(sid, target);
-    if (theirs & OWNER) no("Nobody can do that to the server owner.");
-    if (theirs && !(mine & OWNER)) no("Only the owner can do that to someone with staff permissions.");
+  /** Stops anyone but the owner, and stops the owner doing it to themself. */
+  function moderate(sid, user, bit, target) {
+    need(sid, user, bit);
+    if (perms(sid, target) & OWNER) no("Nobody can do that to the server owner.");
   }
   const audience = (ch) => (ch.server_id === null
     ? rows("SELECT user_id FROM dm_members WHERE channel_id=?1", ch.id)
@@ -261,7 +263,7 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     base.members = rows("SELECT u.id,u.name,u.display,u.avatar,u.status,m.muted_until FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=?1 ORDER BY u.name", sid).map((m) => ({
       ...m, online: online(m.id), roles: given.filter((r) => r.user_id === m.id).map((r) => r.role_id),
     }));
-    base.roles = rows("SELECT id,name,color,perms FROM roles WHERE server_id=?1 ORDER BY id", sid);
+    base.roles = rows("SELECT id,name,color,perms FROM roles WHERE server_id=?1 ORDER BY id", sid).map((r) => ({ ...r, perms: r.perms & GIVABLE }));
     return base;
   }
   function serverFor(sid, user, base) {
@@ -398,11 +400,11 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     emit([user], { ev: "server.gone", id: sid, why });
     syncServer(sid);
   }
+  /** The server a role belongs to, if this person may change it. */
   function role(id, user) {
-    const r = one("SELECT server_id,perms FROM roles WHERE id=?1", id) ?? no("That role no longer exists.");
-    const mine = need(r.server_id, user, 4);
-    if (r.perms & ~mine) no("That role has permissions you don't have.");
-    return [r.server_id, mine];
+    const r = one("SELECT server_id FROM roles WHERE id=?1", id) ?? no("That role no longer exists.");
+    need(r.server_id, user, 4);
+    return r.server_id;
   }
   function channelRole(d, sid) {
     if (d.role == null) return null;
@@ -414,8 +416,8 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
       if (!allow(`create:${c.user}`, 10, 3600000)) no("You've made a lot of servers. Try again in an hour.");
       const sid = insert("INSERT INTO servers(name,owner_id,public,invite,created) VALUES(?1,?2,?3,?4,?5) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16), Date.now());
       run("INSERT INTO members(server_id,user_id) VALUES(?1,?2)", sid, c.user);
-      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Admin", "#c2410c", ALL);
-      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Moderator", "#0f766e", 8 | 16 | 32 | 64);
+      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Admin", "#c2410c", GIVABLE);
+      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "VIP", "#0f766e", 0);
       for (const [name, kind] of [["general", "text"], ["memes", "text"], ["Lounge", "voice"]]) run("INSERT INTO channels(server_id,name,kind) VALUES(?1,?2,?3)", sid, name, kind);
       syncServer(sid);
       return { server: sid };
@@ -472,17 +474,17 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
       syncServer(ch.server_id);
     },
     "role.create"(c, d) {
-      const mine = need(d.server, c.user, 4);
-      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", d.server, text(d, "name", "The role name", 30), color(d), d.perms & mine & ALL);
+      need(d.server, c.user, 4);
+      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", d.server, text(d, "name", "The role name", 30), color(d), d.perms & GIVABLE);
       syncServer(d.server);
     },
     "role.update"(c, d) {
-      const [sid, mine] = role(d.role, c.user);
-      run("UPDATE roles SET name=?2,color=?3,perms=?4 WHERE id=?1", d.role, text(d, "name", "The role name", 30), color(d), d.perms & mine & ALL);
+      const sid = role(d.role, c.user);
+      run("UPDATE roles SET name=?2,color=?3,perms=?4 WHERE id=?1", d.role, text(d, "name", "The role name", 30), color(d), d.perms & GIVABLE);
       syncServer(sid);
     },
     "role.delete"(c, d) {
-      const [sid] = role(d.role, c.user);
+      const sid = role(d.role, c.user);
       const used = one("SELECT name FROM channels WHERE role_id=?1", d.role);
       if (used) no(`${used.name} is limited to this role. Change that channel first.`);
       run("DELETE FROM member_roles WHERE role_id=?1", d.role);
@@ -490,23 +492,23 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
       syncServer(sid);
     },
     "role.set"(c, d) {
-      const [sid, mine] = role(d.role, c.user);
-      if (d.user !== c.user) canTarget(sid, mine, d.user);
+      const sid = role(d.role, c.user);
+      perms(sid, d.user); // they have to be in the server
       if (d.on) run("INSERT OR IGNORE INTO member_roles(server_id,user_id,role_id) VALUES(?1,?2,?3)", sid, d.user, d.role);
       else run("DELETE FROM member_roles WHERE user_id=?1 AND role_id=?2", d.user, d.role);
       syncServer(sid);
     },
     "member.mute"(c, d) {
-      canTarget(d.server, need(d.server, c.user, 16), d.user);
+      moderate(d.server, c.user, 16, d.user);
       run("UPDATE members SET muted_until=?3 WHERE server_id=?1 AND user_id=?2", d.server, d.user, d.minutes > 0 ? Date.now() + Math.min(d.minutes, 40320) * 60000 : 0);
       syncServer(d.server);
     },
     "member.kick"(c, d) {
-      canTarget(d.server, need(d.server, c.user, 32), d.user);
+      moderate(d.server, c.user, 32, d.user);
       removeMember(d.server, d.user, "You were kicked from the server.");
     },
     "member.ban"(c, d) {
-      canTarget(d.server, need(d.server, c.user, 64), d.user);
+      moderate(d.server, c.user, 64, d.user);
       run("INSERT OR IGNORE INTO bans(server_id,user_id) VALUES(?1,?2)", d.server, d.user);
       removeMember(d.server, d.user, "You were banned from the server.");
     },

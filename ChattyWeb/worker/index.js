@@ -8,7 +8,7 @@ import { createChat, SCHEMA } from "./chat.js";
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/") || url.pathname === "/ws") {
+    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/files/") || url.pathname === "/ws") {
       return env.CHATTY.get(env.CHATTY.idFromName("chatty")).fetch(request);
     }
     // Invite links open the normal page, which then joins the server.
@@ -25,6 +25,7 @@ export class Chatty extends DurableObject {
     this.chat = createChat({
       sql: (text, values) => storage.sql.exec(text, ...values).toArray(),
       transact: (work) => storage.transactionSync(work),
+      size: () => storage.sql.databaseSize,
     });
     this.people = new Map(); // socket -> connection
     for (const ws of ctx.getWebSockets()) {

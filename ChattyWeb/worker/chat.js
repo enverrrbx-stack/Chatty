@@ -106,7 +106,42 @@ CREATE TABLE IF NOT EXISTS reads(
   last_id INTEGER NOT NULL,
   PRIMARY KEY(user_id,channel_id)
 );
+
+-- Pictures. used is 0 until a message, profile or server shows the picture.
+CREATE TABLE IF NOT EXISTS files(
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  w INTEGER NOT NULL,
+  h INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL,
+  data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS files_unused ON files(created) WHERE used=0;
+
+CREATE TABLE IF NOT EXISTS meta(version INTEGER NOT NULL);
 `;
+
+// Changes to tables that may already hold people's data. Each group runs once,
+// in order. Add new groups at the end and never edit one that has been published.
+const UPGRADES = [[
+  "ALTER TABLE users ADD COLUMN display TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN banner TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN created INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE servers ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE servers ADD COLUMN banner TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE servers ADD COLUMN created INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE messages ADD COLUMN image TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE reads ADD COLUMN mentions INTEGER NOT NULL DEFAULT 0",
+]];
+
+const MAX_PICTURE = 1500000;       // bytes
+const MAX_DATABASE = 900000000;    // Cloudflare's free plan stops at 1 GB
 
 const SESSION_DAYS = 30;
 const ALL = 127, OWNER = 128; // keep the permission bits in step with web/app.js
@@ -121,13 +156,30 @@ const text = (d, key, label, max) => {
   if ([...value].length > max) no(`${label} can be up to ${max} characters.`);
   return value;
 };
+/** Text that may be empty, without characters that could garble the page around it. */
+const loose = (value, label, max) => {
+  const clean = String(value ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  if ([...clean].length > max) no(`${label} can be up to ${max} characters.`);
+  return clean;
+};
+const bannerColor = (value) => (/^#[0-9a-f]{6}$/i.test(value) ? value : "");
+/** Works out what a picture really is from its first bytes. */
+function pictureType(buffer) {
+  const start = Buffer.from(buffer.slice(0, 12)).toString("latin1");
+  if (start.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (start.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (/^GIF8[79]a/.test(start)) return "image/gif";
+  if (start.startsWith("RIFF") && start.slice(8) === "WEBP") return "image/webp";
+  return "";
+}
 const color = (d) => (/^#[0-9a-f]{6}$/i.test(d.color) ? d.color : "#5b7a99");
 
 /**
  * sql(text, values) runs one query and returns its rows.
  * transact(work) runs work, undoing its database changes if it throws.
+ * size() is how many bytes the database uses.
  */
-export function createChat({ sql, transact }) {
+export function createChat({ sql, transact, size }) {
   const conns = new Map(); // id -> { id, user, name, write }
   const voice = new Map(); // channel -> people in the call
   const recent = new Map();
@@ -148,6 +200,13 @@ export function createChat({ sql, transact }) {
   const one = (query, ...args) => rows(query, ...args)[0];
   const run = (query, ...args) => { rows(query, ...args); };
   const insert = (query, ...args) => rows(query, ...args)[0].id;
+
+  for (let version = one("SELECT MAX(version) AS v FROM meta").v ?? 0; version < UPGRADES.length; version++) {
+    transact(() => {
+      UPGRADES[version].forEach((change) => run(change));
+      run("INSERT INTO meta(version) VALUES(?1)", version + 1);
+    });
+  }
 
   const allow = (key, max, window) => {
     if (recent.size > 5000) recent.clear();
@@ -196,9 +255,9 @@ export function createChat({ sql, transact }) {
   const voiceList = (id) => (voice.get(id) || []).map(({ conn, user, name, muted, video }) => ({ conn, id: user, name, muted, video }));
 
   function serverBase(sid) {
-    const base = one("SELECT id,name,description,owner_id,public,invite,antispam FROM servers WHERE id=?1", sid) ?? no("That server no longer exists.");
+    const base = one("SELECT id,name,description,owner_id,public,invite,antispam,icon,banner,created FROM servers WHERE id=?1", sid) ?? no("That server no longer exists.");
     const given = rows("SELECT user_id,role_id FROM member_roles WHERE server_id=?1 ORDER BY role_id", sid);
-    base.members = rows("SELECT u.id,u.name,m.muted_until FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=?1 ORDER BY u.name", sid).map((m) => ({
+    base.members = rows("SELECT u.id,u.name,u.display,u.avatar,u.status,m.muted_until FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=?1 ORDER BY u.name", sid).map((m) => ({
       ...m, online: online(m.id), roles: given.filter((r) => r.user_id === m.id).map((r) => r.role_id),
     }));
     base.roles = rows("SELECT id,name,color,perms FROM roles WHERE server_id=?1 ORDER BY id", sid);
@@ -206,7 +265,7 @@ export function createChat({ sql, transact }) {
   }
   function serverFor(sid, user, base) {
     const p = perms(sid, user);
-    const channels = rows("SELECT c.id,c.name,c.kind,c.role_id,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id FROM channels c WHERE c.server_id=?1 AND (c.role_id IS NULL OR ?3 OR EXISTS(SELECT 1 FROM member_roles mr WHERE mr.user_id=?2 AND mr.role_id=c.role_id)) ORDER BY c.kind,c.id", sid, user, Boolean(p & 2));
+    const channels = rows("SELECT c.id,c.name,c.kind,c.role_id,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id,COALESCE((SELECT r.mentions FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS mentions FROM channels c WHERE c.server_id=?1 AND (c.role_id IS NULL OR ?3 OR EXISTS(SELECT 1 FROM member_roles mr WHERE mr.user_id=?2 AND mr.role_id=c.role_id)) ORDER BY c.kind,c.id", sid, user, Boolean(p & 2));
     return { ...base, perms: p, channels: channels.map((c) => ({ ...c, voice: voiceList(c.id) })) };
   }
   function syncServer(sid) {
@@ -218,16 +277,26 @@ export function createChat({ sql, transact }) {
     voiceAudit();
   }
   function dmFor(id, user) {
-    const dm = one("SELECT c.id,c.name,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id FROM channels c WHERE c.id=?1", id, user) ?? no("That conversation no longer exists.");
+    const dm = one("SELECT c.id,c.name,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id,COALESCE((SELECT r.mentions FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS mentions FROM channels c WHERE c.id=?1", id, user) ?? no("That conversation no longer exists.");
     return { ...dm, group: Boolean(dm.name), voice: voiceList(id),
-      members: rows("SELECT u.id,u.name FROM dm_members d JOIN users u ON u.id=d.user_id WHERE d.channel_id=?1 ORDER BY u.name", id).map((m) => ({ ...m, online: online(m.id) })) };
+      members: rows("SELECT u.id,u.name,u.display,u.avatar,u.status FROM dm_members d JOIN users u ON u.id=d.user_id WHERE d.channel_id=?1 ORDER BY u.name", id).map((m) => ({ ...m, online: online(m.id) })) };
   }
   function syncDm(id) {
     for (const { user_id } of rows("SELECT user_id FROM dm_members WHERE channel_id=?1", id)) {
       emit([user_id], { ev: "dm", dm: dmFor(id, user_id) });
     }
   }
+  const dropFile = (id) => { if (id) run("DELETE FROM files WHERE id=?1", id); };
+  /** Puts an uploaded picture to use in place of an old one. "" means no picture. */
+  function usePicture(id, user, old = "") {
+    if (!id) id = "";
+    if (id === old) return old;
+    if (id && !rows("UPDATE files SET used=1 WHERE id=?1 AND user_id=?2 AND used=0 RETURNING used", String(id), user).length) no("That picture didn't upload. Try again.");
+    dropFile(old);
+    return id;
+  }
   function dropChannel(id) {
+    run("DELETE FROM files WHERE id IN (SELECT image FROM messages WHERE channel_id=?1 AND image<>'')", id);
     for (const table of ["messages", "reads", "dm_members"]) run(`DELETE FROM ${table} WHERE channel_id=?1`, id);
     run("DELETE FROM channels WHERE id=?1", id);
   }
@@ -235,8 +304,8 @@ export function createChat({ sql, transact }) {
     const ch = one(CHANNEL, id);
     if (ch) emit(audience(ch), { ev: "voice", channel: id, users: voiceList(id) });
   }
-  const friendsOf = (user) => rows("SELECT u.id,u.name,f.accepted,f.from_id FROM friends f JOIN users u ON u.id=(CASE WHEN f.from_id=?1 THEN f.to_id ELSE f.from_id END) WHERE f.from_id=?1 OR f.to_id=?1 ORDER BY u.name", user).map((f) => ({
-    ...f, state: f.accepted ? "friend" : f.from_id === user ? "out" : "in", online: Boolean(f.accepted) && online(f.id),
+  const friendsOf = (user) => rows("SELECT u.id,u.name,u.display,u.avatar,u.status,f.accepted,f.from_id FROM friends f JOIN users u ON u.id=(CASE WHEN f.from_id=?1 THEN f.to_id ELSE f.from_id END) WHERE f.from_id=?1 OR f.to_id=?1 ORDER BY u.name", user).map((f) => ({
+    ...f, state: f.accepted ? "friend" : f.from_id === user ? "out" : "in", status: f.accepted ? f.status : undefined, online: Boolean(f.accepted) && online(f.id),
   }));
   const syncFriends = (...people) => people.forEach((user) => emit([user], { ev: "friends", friends: friendsOf(user) }));
   function unfriend(a, b) {
@@ -248,8 +317,10 @@ export function createChat({ sql, transact }) {
     const id = roomOf(conn);
     if (id === undefined) return;
     voice.set(id, voice.get(id).filter((s) => s.conn !== conn));
-    if (!voice.get(id).length) voice.delete(id);
+    const over = !voice.get(id).length;
+    if (over) voice.delete(id);
     voicePush(id);
+    if (over) endCallNote(id);
   }
   function voiceAudit() {
     for (const [id, room] of [...voice]) for (const s of [...room]) {
@@ -259,14 +330,41 @@ export function createChat({ sql, transact }) {
       }
     }
   }
-  function presence(user, on) {
-    emit(rows("SELECT user_id FROM members WHERE server_id IN (SELECT server_id FROM members WHERE user_id=?1) UNION SELECT user_id FROM dm_members WHERE channel_id IN (SELECT channel_id FROM dm_members WHERE user_id=?1) UNION SELECT CASE WHEN from_id=?1 THEN to_id ELSE from_id END FROM friends WHERE accepted=1 AND (from_id=?1 OR to_id=?1)", user).map((r) => r.user_id), { ev: "presence", user, online: on });
+  /** Writes how long a direct call lasted into its "started a call" line. */
+  function endCallNote(id) {
+    const ch = one(CHANNEL, id);
+    if (!ch || ch.server_id !== null) return;
+    const note = one("SELECT id,created FROM messages WHERE channel_id=?1 AND kind='call' AND body='' ORDER BY id DESC LIMIT 1", id);
+    if (!note) return;
+    run("UPDATE messages SET body=?2 WHERE id=?1", note.id, String(Math.max(1, Math.round((Date.now() - note.created) / 1000))));
+    announce(ch, note.id);
   }
-  const MESSAGE = "SELECT m.id,m.channel_id,m.user_id,u.name,m.body,m.created,m.edited FROM messages m JOIN users u ON u.id=m.user_id WHERE m.id=?1";
-  const announce = (ch, id) => emit(audience(ch), { ev: "msg", msg: one(MESSAGE, id) });
-  function post(ch, user, body) {
-    const id = insert("INSERT INTO messages(channel_id,user_id,body,created) VALUES(?1,?2,?3,?4) RETURNING id", ch.id, user, body, Date.now());
-    announce(ch, id);
+  /** Everyone who can see this person somewhere. */
+  const circle = (user) => rows("SELECT user_id FROM members WHERE server_id IN (SELECT server_id FROM members WHERE user_id=?1) UNION SELECT user_id FROM dm_members WHERE channel_id IN (SELECT channel_id FROM dm_members WHERE user_id=?1) UNION SELECT CASE WHEN from_id=?1 THEN to_id ELSE from_id END FROM friends WHERE accepted=1 AND (from_id=?1 OR to_id=?1)", user).map((r) => r.user_id);
+  const presence = (user, on) => emit(circle(user), { ev: "presence", user, online: on });
+  const PROFILE = "SELECT id,name,display,avatar,status,banner,bio,created FROM users WHERE id=?1";
+  const MESSAGES = "SELECT m.id,m.channel_id,m.user_id,u.name,u.display,u.avatar,m.body,m.created,m.edited,m.kind,m.image,f.w,f.h FROM messages m JOIN users u ON u.id=m.user_id LEFT JOIN files f ON f.id=m.image";
+  const MESSAGE = `${MESSAGES} WHERE m.id=?1`;
+  const announce = (ch, id, mentions = []) => emit(audience(ch), { ev: "msg", msg: one(MESSAGE, id), mentions });
+
+  /** Counts a new message for the people it is meant for, and returns their ids. */
+  function callOut(ch, user, body) {
+    let hits = audience(ch).filter((u) => u !== user);
+    if (ch.server_id !== null && !(/(?<![\w@])@everyone\b/.test(body) && perms(ch.server_id, user) & 1)) {
+      const names = new Set([...body.matchAll(/(?<![\w@])@([\w.-]{2,24})/g)].flatMap(([, n]) => [n, n.replace(/[.-]+$/, "")]));
+      const ids = [...names].slice(0, 20).map((n) => one("SELECT id FROM users WHERE name=?1", n)?.id);
+      hits = hits.filter((u) => ids.includes(u));
+    }
+    if (hits.length) {
+      const deaf = rows("SELECT user_id FROM blocks WHERE blocked_id=?1", user).map((r) => r.user_id);
+      hits = hits.filter((u) => !deaf.includes(u));
+    }
+    for (const u of hits) run("INSERT INTO reads(user_id,channel_id,last_id,mentions) VALUES(?1,?2,0,1) ON CONFLICT(user_id,channel_id) DO UPDATE SET mentions=mentions+1", u, ch.id);
+    return hits;
+  }
+  function post(ch, user, body, { kind = "", image = "" } = {}) {
+    const id = insert("INSERT INTO messages(channel_id,user_id,body,created,kind,image) VALUES(?1,?2,?3,?4,?5,?6) RETURNING id", ch.id, user, body, Date.now(), kind, image);
+    announce(ch, id, callOut(ch, user, body));
     return id;
   }
   const markRead = (user, id) => run("INSERT OR REPLACE INTO reads(user_id,channel_id,last_id) SELECT ?1,?2,COALESCE(MAX(id),0) FROM messages WHERE channel_id=?2", user, id);
@@ -313,7 +411,7 @@ export function createChat({ sql, transact }) {
   const ops = {
     "server.create"(c, d) {
       if (!allow(`create:${c.user}`, 10, 3600000)) no("You've made a lot of servers. Try again in an hour.");
-      const sid = insert("INSERT INTO servers(name,owner_id,public,invite) VALUES(?1,?2,?3,?4) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16));
+      const sid = insert("INSERT INTO servers(name,owner_id,public,invite,created) VALUES(?1,?2,?3,?4,?5) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16), Date.now());
       run("INSERT INTO members(server_id,user_id) VALUES(?1,?2)", sid, c.user);
       run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Admin", "#c2410c", ALL);
       run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Moderator", "#0f766e", 8 | 16 | 32 | 64);
@@ -323,10 +421,12 @@ export function createChat({ sql, transact }) {
     },
     "server.join": (c, d) => join((one("SELECT id FROM servers WHERE invite=?1", text(d, "invite", "The invite", 200)) ?? no("That invite doesn't work. Ask for a new one.")).id, c.user),
     "server.join_public": (c, d) => join((one("SELECT id FROM servers WHERE id=?1 AND public=1", d.server) ?? no("That server isn't public any more.")).id, c.user),
-    "server.browse": (c, d) => rows("SELECT s.id,s.name,s.description,(SELECT COUNT(*) FROM members m WHERE m.server_id=s.id) AS people FROM servers s WHERE s.public=1 AND instr(lower(s.name||' '||s.description),lower(?1))>0 ORDER BY people DESC,s.id LIMIT 50", String(d.q ?? "").trim()),
+    "server.browse": (c, d) => rows("SELECT s.id,s.name,s.description,s.icon,s.banner,(SELECT COUNT(*) FROM members m WHERE m.server_id=s.id) AS people FROM servers s WHERE s.public=1 AND instr(lower(s.name||' '||s.description),lower(?1))>0 ORDER BY people DESC,s.id LIMIT 50", String(d.q ?? "").trim()),
     "server.update"(c, d) {
       need(d.server, c.user, 1);
-      run("UPDATE servers SET name=?2,description=?3,public=?4,antispam=?5 WHERE id=?1", d.server, text(d, "name", "The server name", 50), String(d.description ?? "").trim().slice(0, 200), Boolean(d.public), Boolean(d.antispam));
+      const old = one("SELECT icon,banner FROM servers WHERE id=?1", d.server);
+      run("UPDATE servers SET name=?2,description=?3,public=?4,antispam=?5,icon=?6,banner=?7 WHERE id=?1", d.server, text(d, "name", "The server name", 50), loose(d.description, "The description", 200), Boolean(d.public), Boolean(d.antispam),
+        d.icon === undefined ? old.icon : usePicture(d.icon, c.user, old.icon), d.banner === undefined ? old.banner : bannerColor(d.banner));
       syncServer(d.server);
     },
     "server.new_invite"(c, d) {
@@ -343,6 +443,7 @@ export function createChat({ sql, transact }) {
     "server.delete"(c, d) {
       need(d.server, c.user, OWNER);
       for (const ch of rows("SELECT id FROM channels WHERE server_id=?1", d.server)) dropChannel(ch.id);
+      dropFile(one("SELECT icon FROM servers WHERE id=?1", d.server).icon);
       const members = rows("SELECT user_id FROM members WHERE server_id=?1", d.server).map((m) => m.user_id);
       for (const table of ["member_roles", "members", "bans", "roles"]) run(`DELETE FROM ${table} WHERE server_id=?1`, d.server);
       run("DELETE FROM servers WHERE id=?1", d.server);
@@ -408,29 +509,29 @@ export function createChat({ sql, transact }) {
       run("INSERT OR IGNORE INTO bans(server_id,user_id) VALUES(?1,?2)", d.server, d.user);
       removeMember(d.server, d.user, "You were banned from the server.");
     },
-    "ban.list"(c, d) { need(d.server, c.user, 64); return rows("SELECT u.id,u.name FROM bans b JOIN users u ON u.id=b.user_id WHERE b.server_id=?1 ORDER BY u.name", d.server); },
+    "ban.list"(c, d) { need(d.server, c.user, 64); return rows("SELECT u.id,u.name,u.display,u.avatar FROM bans b JOIN users u ON u.id=b.user_id WHERE b.server_id=?1 ORDER BY u.name", d.server); },
     "ban.remove"(c, d) { need(d.server, c.user, 64); run("DELETE FROM bans WHERE server_id=?1 AND user_id=?2", d.server, d.user); },
     "msg.history"(c, d) {
       const ch = channel(d.channel, c.user);
-      return rows("SELECT m.id,m.channel_id,m.user_id,u.name,m.body,m.created,m.edited FROM messages m JOIN users u ON u.id=m.user_id WHERE m.channel_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 50", ch.id, d.before ?? Number.MAX_SAFE_INTEGER).reverse();
+      return rows(`${MESSAGES} WHERE m.channel_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 50`, ch.id, d.before ?? Number.MAX_SAFE_INTEGER).reverse();
     },
     "msg.send"(c, d) {
       const ch = channel(d.channel, c.user);
       if (ch.kind === "voice") no("Voice channels don't take text messages.");
       canTalk(ch, c.user);
-      const body = text(d, "body", "The message", 2000);
+      const body = d.image ? loose(d.body, "The message", 2000) : text(d, "body", "The message", 2000);
       if (!allow(`msg:${c.user}`, 8, 5000)) no("You're sending messages too fast. Wait a few seconds.");
       checkSpam(ch, c.user, body);
-      const id = post(ch, c.user, body);
+      const id = post(ch, c.user, body, { image: usePicture(d.image, c.user) });
       markRead(c.user, ch.id);
       return { id };
     },
     "msg.edit"(c, d) {
       const m = one(MESSAGE, d.id) ?? no("That message is already gone.");
       const ch = channel(m.channel_id, c.user);
-      if (m.user_id !== c.user) no("You can only edit your own messages.");
+      if (m.user_id !== c.user || m.kind) no("You can only edit your own messages.");
       canTalk(ch, c.user);
-      const body = text(d, "body", "The message", 2000);
+      const body = m.image ? loose(d.body, "The message", 2000) : text(d, "body", "The message", 2000);
       checkSpam(ch, c.user, body);
       run("UPDATE messages SET body=?2,edited=1 WHERE id=?1", d.id, body);
       announce(ch, d.id);
@@ -438,18 +539,34 @@ export function createChat({ sql, transact }) {
     "msg.delete"(c, d) {
       const m = one(MESSAGE, d.id) ?? no("That message is already gone.");
       const ch = channel(m.channel_id, c.user);
+      if (m.kind) no("Call history can't be deleted.");
       if (m.user_id !== c.user) {
         if (ch.server_id === null) no("You can only delete your own messages here.");
         need(ch.server_id, c.user, 8);
       }
       run("DELETE FROM messages WHERE id=?1", d.id);
+      dropFile(m.image);
       emit(audience(ch), { ev: "msg.gone", channel: ch.id, id: d.id });
     },
     read(c, d) { markRead(c.user, channel(d.channel, c.user).id); },
     typing(c, d) {
       const ch = channel(d.channel, c.user);
       canTalk(ch, c.user);
-      emit(audience(ch).filter((u) => u !== c.user), { ev: "typing", channel: ch.id, name: c.name });
+      emit(audience(ch).filter((u) => u !== c.user), { ev: "typing", channel: ch.id, user: c.user, name: c.name });
+    },
+    "profile.get"(c, d) {
+      const seen = d.user === c.user || circle(d.user).includes(c.user) || friendsOf(c.user).some((f) => f.id === d.user);
+      return (seen && one(PROFILE, d.user)) || no("You can't see that profile.");
+    },
+    "profile.update"(c, d) {
+      if (!allow(`profile:${c.user}`, 20, 600000)) no("You've changed your profile a lot. Wait ten minutes and try again.");
+      const old = one(PROFILE, c.user);
+      const line = (value, label, max) => loose(value, label, max).replace(/\s+/g, " ");
+      run("UPDATE users SET display=?2,status=?3,bio=?4,banner=?5,avatar=?6 WHERE id=?1", c.user,
+        line(d.display, "Your display name", 32), line(d.status, "Your status", 60), loose(d.bio, "Your bio", 190), bannerColor(d.banner), usePicture(d.avatar, c.user, old.avatar));
+      const profile = one(PROFILE, c.user);
+      emit([...circle(c.user), c.user], { ev: "profile", user: { id: c.user, name: profile.name, display: profile.display, avatar: profile.avatar, status: profile.status } });
+      emit([c.user], { ev: "me", me: profile });
     },
     "friend.add"(c, d) {
       const wanted = text(d, "name", "The username", 24);
@@ -488,6 +605,21 @@ export function createChat({ sql, transact }) {
       syncDm(id);
       return { channel: id };
     },
+    "dm.add"(c, d) {
+      const ch = channel(d.channel, c.user);
+      if (ch.kind !== "dm" || !ch.name) no("You can only add people to groups.");
+      const wanted = text(d, "name", "The username", 24);
+      const { id, name } = one("SELECT id,name FROM users WHERE name=?1", wanted) ?? no(`User "${wanted}" doesn't exist. Check the spelling.`);
+      if (one("SELECT 1 AS yes FROM blocks WHERE (user_id=?1 AND blocked_id=?2) OR (user_id=?2 AND blocked_id=?1)", c.user, id)) no(`You can't add ${name}.`);
+      const people = audience(ch);
+      if (people.includes(id)) no(`${name} is already in this group.`);
+      if (people.length >= 10) no("A group can have up to 10 people.");
+      if (!allow(`dm:${c.user}`, 20, 3600000)) no("You've started a lot of conversations. Try again later.");
+      run("INSERT INTO dm_members(channel_id,user_id) VALUES(?1,?2)", ch.id, id);
+      markRead(id, ch.id);
+      syncDm(ch.id);
+      return { name };
+    },
     "dm.leave"(c, d) {
       const ch = channel(d.channel, c.user);
       if (ch.kind !== "dm" || !ch.name) no("You can only leave group conversations.");
@@ -518,6 +650,7 @@ export function createChat({ sql, transact }) {
       room.push({ conn: c.id, user: c.user, name: c.name, muted: Boolean(d.muted), video: false, since: Date.now() });
       voice.set(ch.id, room);
       voicePush(ch.id);
+      if (ch.server_id === null && !peers.length) { post(ch, c.user, "", { kind: "call" }); markRead(c.user, ch.id); }
       return { peers };
     },
     "voice.leave"(c) { voiceDrop(c.id); },
@@ -608,7 +741,7 @@ export function createChat({ sql, transact }) {
 
   function userOf(request) {
     const token = tokenOf(request);
-    return token && one("SELECT u.id,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?1 AND s.expires>?2", fingerprint(token), Date.now());
+    return token && one("SELECT u.id,u.name,u.display,u.avatar,u.status,u.banner,u.bio,u.created FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?1 AND s.expires>?2", fingerprint(token), Date.now());
   }
 
   /** Other websites must not be able to act as someone who is logged in here. */
@@ -629,14 +762,45 @@ export function createChat({ sql, transact }) {
     return json(200, { ok: true }, cookie(request, token, SESSION_DAYS * 86400));
   }
 
+  /** Pictures are only shown to people who are logged in. */
+  function picture(request, id) {
+    const found = userOf(request) && one("SELECT type,data FROM files WHERE id=?1", id);
+    if (!found) return json(404, { error: "Not found." });
+    return new Response(found.data, { headers: {
+      "content-type": found.type, "cache-control": "private, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox",
+    } });
+  }
+
+  async function upload(request) {
+    const user = userOf(request);
+    if (!user) return json(401, { error: "Log in again to send pictures." });
+    if (!allow(`upload:${user.id}`, 30, 600000)) return json(429, { error: "You've sent a lot of pictures. Wait ten minutes and try again." });
+    const tooBig = () => json(413, { error: "That picture is too big. Use one under 1.5 MB." });
+    if (Number(request.headers.get("content-length")) > MAX_PICTURE) return tooBig();
+    const data = await request.arrayBuffer();
+    if (data.byteLength > MAX_PICTURE) return tooBig();
+    const type = pictureType(data);
+    if (!type) return json(400, { error: "Chatty can send PNG, JPEG, GIF and WebP pictures." });
+    run("DELETE FROM files WHERE used=0 AND created<?1", Date.now() - 86400000);
+    if (size() > MAX_DATABASE) return json(507, { error: "Chatty is out of space for pictures." });
+    const query = new URL(request.url).searchParams;
+    const side = (key) => Math.min(Math.max(Math.round(Number(query.get(key))) || 1, 1), 10000);
+    const id = randomBytes(16).toString("hex");
+    run("INSERT INTO files(id,user_id,type,w,h,created,data) VALUES(?1,?2,?3,?4,?5,?6,?7)", id, user.id, type, side("w"), side("h"), Date.now(), data);
+    return json(200, { id });
+  }
+
   async function api(request) {
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/api/me") {
       const user = userOf(request);
       return user ? json(200, user) : json(401, { error: "Not signed in." });
     }
-    if (request.method !== "POST" || !["/api/register", "/api/login", "/api/logout"].includes(path)) return json(404, { error: "Not found." });
+    if (request.method === "GET" && path.startsWith("/files/")) return picture(request, path.slice(7));
+    if (request.method !== "POST" || !["/api/register", "/api/login", "/api/logout", "/api/upload"].includes(path)) return json(404, { error: "Not found." });
     if (!sameSite(request)) return json(403, { error: "Wrong origin." });
+    if (path === "/api/upload") return upload(request);
     if (path === "/api/logout") {
       run("DELETE FROM sessions WHERE token=?1", fingerprint(tokenOf(request)));
       return json(200, { ok: true }, cookie(request, "", 0));
@@ -656,7 +820,7 @@ export function createChat({ sql, transact }) {
 
     if (creating) {
       const salt = randomBytes(16).toString("hex");
-      const added = one("INSERT OR IGNORE INTO users(name,pass) VALUES(?1,?2) RETURNING id", name, `${salt}:${scryptSync(password, salt, 32).toString("hex")}`);
+      const added = one("INSERT OR IGNORE INTO users(name,pass,created) VALUES(?1,?2,?3) RETURNING id", name, `${salt}:${scryptSync(password, salt, 32).toString("hex")}`, Date.now());
       return added ? startSession(request, added.id) : json(409, { error: "That username is taken." });
     }
     const found = one("SELECT id,pass FROM users WHERE name=?1", name);

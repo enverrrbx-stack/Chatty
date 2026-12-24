@@ -150,7 +150,11 @@ async function start() {
   }
   if (!response.ok) return retry();
   socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-  socket.onmessage = (event) => { if (event.data !== "pong") receive(JSON.parse(event.data)); };
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) receiveSound(event.data);
+    else if (event.data !== "pong") receive(JSON.parse(event.data));
+  };
   socket.onclose = () => {
     for (const { reject } of waiting.values()) reject(new Error("The connection dropped. Try again."));
     waiting.clear();
@@ -306,7 +310,10 @@ const handlers = {
     const started = !place.channel.voice.length && users.length;
     place.channel.voice = users;
     if (started && place.dm && users[0].id !== me.id) toast(`${called(users[0])} started a call.`);
-    if (call?.channel === channel) syncPeers(users);
+    if (call?.channel === channel) {
+      syncPeers(users);
+      for (const u of users) call.ringing.delete(u.id);
+    }
     render();
   },
   "voice.removed"() { if (call) endCall("You were removed from the call."); },
@@ -1490,9 +1497,10 @@ $("d-member").onclose = () => { memberShown = null; };
 
 // ---- voice and video -------------------------------------------------------
 // Everyone in a room connects straight to everyone else (WebRTC). The server
-// only passes along the messages browsers need to find each other.
+// passes along the messages browsers need to find each other. When a network
+// blocks the direct link, the sound goes through the server instead.
 
-let call = null; // { channel, mic, video, sharing, muted, peers, joined, warned }
+let call = null; // { channel, mic, video, sharing, muted, peers, joined, warned, ringing, capture, relayTo }
 
 const prefs = { muted: false, deaf: false };
 
@@ -1501,7 +1509,10 @@ function applySound() {
   if (call) {
     call.muted = !call.mic || prefs.muted || prefs.deaf;
     if (call.mic) call.mic.enabled = !call.muted;
-    for (const peer of call.peers.values()) peer.audio.muted = prefs.deaf;
+    for (const peer of call.peers.values()) {
+      peer.audio.muted = prefs.deaf;
+      if (peer.out) peer.out.gain.value = prefs.deaf ? 0 : 1;
+    }
   }
 }
 
@@ -1532,7 +1543,7 @@ setInterval(() => {
 
 async function joinCall(channel) {
   if (call) leaveCall();
-  const mine = { channel, mic: null, video: null, sharing: false, muted: true, peers: new Map() };
+  const mine = { channel, mic: null, video: null, sharing: false, muted: true, peers: new Map(), ringing: new Set(), relayTo: [] };
   call = mine;
   render();
   const relay = fetch("/api/ice", { method: "POST", signal: AbortSignal.timeout(5000) })
@@ -1551,6 +1562,9 @@ async function joinCall(channel) {
     const { peers } = await ask("voice.join", { channel, muted: mine.muted });
     if (call !== mine) return;
     mine.joined = true;
+    // The first one in is calling the others: ring until they pick up.
+    const { dm } = find(channel) ?? {};
+    if (dm && !peers.length) mine.ringing = new Set(dm.members.map((m) => m.id).filter((id) => id !== me.id));
     for (const conn of peers) connectTo(conn);
     syncPeers(find(channel)?.channel.voice ?? []);
   } catch (error) {
@@ -1570,6 +1584,7 @@ function endCall(why) {
   if (!old) return;
   old.mic?.stop();
   stopListening(myConn);
+  stopCapture(old);
   old.video?.stop();
   for (const conn of old.peers.keys()) dropPeer(old, conn);
   if (why) toast(why);
@@ -1582,6 +1597,7 @@ function connectTo(conn) {
   const peer = {
     pc, polite: myConn > conn, offering: false, ignoring: false,
     audio: h("audio", { autoplay: true }), video: null, videoSender: null,
+    since: Date.now(), heard: 0, track: null, out: null, decoder: null, next: 0,
   };
   mine.peers.set(conn, peer);
   watchPeer(mine, conn, peer);
@@ -1593,7 +1609,8 @@ function connectTo(conn) {
     if (track.kind === "audio") {
       peer.audio.srcObject = new MediaStream([track]);
       peer.audio.play().catch(() => {});
-      listen(conn, track);
+      peer.track = track;
+      if (!peer.out) listen(conn, track);
     } else {
       peer.video = new MediaStream([track]);
       renderStage();
@@ -1612,7 +1629,13 @@ function connectTo(conn) {
   };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === "failed") pc.restartIce();
-    if (pc.connectionState === "connected") { clearTimeout(peer.timer); peer.timer = null; peer.slow = false; }
+    if (direct(peer)) { 
+      clearTimeout(peer.timer);
+      peer.timer = null;
+      peer.slow = false;
+      closeRelay(peer);
+      if (peer.track) listen(conn, peer.track);
+    }
     else if (!peer.timer && !peer.slow) watchPeer(mine, conn, peer);
     renderStage();
     renderCallBar();
@@ -1624,11 +1647,134 @@ function connectTo(conn) {
   return peer;
 }
 
+const direct = (peer) => peer.pc.connectionState === "connected";
+// Browsers slow down timers in background tabs, so allow long gaps.
+const relayed = (peer) => Date.now() - peer.heard < 70000;
+const linked = (peer) => direct(peer) || relayed(peer);
+
+// ---- sound through the server ----------------------------------------------
+// Used only while the direct link to someone is closed. Each message lists who
+// it is for, followed by 60 ms of Opus sound, or nothing to say "I'm here".
+
+const canRelay = "AudioEncoder" in window && "AudioDecoder" in window && "AudioWorkletNode" in window;
+
+function sendSound(to, data = new Uint8Array(0)) {
+  // Skip sound rather than let it pile up on a slow connection.
+  if (!to.length || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 16000) return;
+  const message = new Uint8Array(1 + to.length * 8 + data.length);
+  const view = new DataView(message.buffer);
+  view.setUint8(0, to.length);
+  to.forEach((conn, i) => view.setFloat64(1 + i * 8, conn));
+  message.set(data, 1 + to.length * 8);
+  socket.send(message);
+}
+
+function relayTick() {
+  if (!call?.joined || !canRelay) return;
+  const now = Date.now();
+  call.relayTo = [...call.peers].filter(([, p]) => direct(p) ? now - p.heard < 5000 : now - p.since > 2500).map(([conn]) => conn);
+  sendSound(call.relayTo);
+  if (call.relayTo.length) capture(call);
+}
+setInterval(relayTick, 2000);
+
+/** Starts turning the microphone into small pieces of Opus sound. */
+async function capture(mine) {
+  if (mine.capture || !mine.mic) return;
+  const mic = mine.capture = {};
+  try {
+    sound ??= new AudioContext();
+    await sound.audioWorklet.addModule("/sound.js");
+    if (call !== mine) return;
+    mic.encoder = new AudioEncoder({
+      output(chunk) {
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        sendSound(mine.relayTo, data);
+      },
+      error(error) { console.error(error); stopCapture(mine); },
+    });
+    mic.encoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: 24000, opus: { frameDuration: 60000 } });
+    mic.source = sound.createMediaStreamSource(new MediaStream([mine.mic]));
+    mic.node = new AudioWorkletNode(sound, "chatty-mic");
+    let time = 0, quiet = 0;
+    mic.node.port.onmessage = ({ data }) => {
+      time += 60000;
+      // Send nothing while nobody is talking, but keep the ends of words.
+      const loud = data.some((x) => Math.abs(x) > 0.006);
+      quiet = loud ? 0 : quiet + 1;
+      if (!mine.relayTo.length || mine.muted || quiet > 8 || mic.encoder?.state !== "configured") return;
+      const piece = new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: data.length, numberOfChannels: 1, timestamp: time, data });
+      mic.encoder.encode(piece);
+      piece.close();
+    };
+    mic.source.connect(mic.node).connect(sound.destination); // the node itself is silent
+  } catch (error) {
+    console.error(error);
+    stopCapture(mine);
+  }
+}
+function stopCapture(mine) {
+  const mic = mine.capture;
+  mine.capture = null;
+  mic?.source?.disconnect();
+  mic?.node?.disconnect();
+  if (mic?.encoder && mic.encoder.state !== "closed") mic.encoder.close();
+}
+
+function receiveSound(message) {
+  if (!call?.joined || !canRelay) return;
+  const conn = new DataView(message).getFloat64(0);
+  const peer = call.peers.get(conn) ?? connectTo(conn);
+  const fresh = !relayed(peer);
+  peer.heard = Date.now();
+  if (fresh) { peer.slow = false; renderStage(); renderCallBar(); }
+  if (message.byteLength === 8 || direct(peer)) return;
+  if (!peer.decoder) openRelay(conn, peer);
+  peer.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: 0, data: new Uint8Array(message, 8) }));
+}
+
+/** Gets ready to play someone's sound that comes through the server. */
+function openRelay(conn, peer) {
+  sound ??= new AudioContext();
+  sound.resume().catch(() => {});
+  stopListening(conn);
+  const analyser = sound.createAnalyser();
+  analyser.fftSize = 512;
+  peer.out = sound.createGain();
+  peer.out.gain.value = prefs.deaf ? 0 : 1;
+  peer.out.connect(analyser);
+  peer.out.connect(sound.destination);
+  meters.set(conn, { analyser, source: peer.out, data: new Float32Array(512) });
+  peer.decoder = new AudioDecoder({
+    output(piece) {
+      const buffer = sound.createBuffer(1, piece.numberOfFrames, piece.sampleRate);
+      piece.copyTo(buffer.getChannelData(0), { planeIndex: 0, format: "f32-planar" });
+      piece.close();
+      const now = sound.currentTime;
+      if (!peer.out || peer.next > now + 0.6) return; // too far behind: skip ahead
+      if (peer.next < now + 0.01) peer.next = now + 0.12; // a little slack for uneven arrival
+      const player = sound.createBufferSource();
+      player.buffer = buffer;
+      player.connect(peer.out);
+      player.start(peer.next);
+      peer.next += buffer.duration;
+    },
+    error(error) { console.error(error); closeRelay(peer); },
+  });
+  peer.decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
+}
+function closeRelay(peer) {
+  peer.out?.disconnect();
+  if (peer.decoder && peer.decoder.state !== "closed") peer.decoder.close();
+  peer.out = peer.decoder = null;
+}
+
 /** Says so when the link to someone still isn't open after a while. */
 function watchPeer(mine, conn, peer) {
   peer.timer = setTimeout(() => {
     peer.timer = null;
-    if (call !== mine || mine.peers.get(conn) !== peer || peer.pc.connectionState === "connected") return;
+    if (call !== mine || mine.peers.get(conn) !== peer || linked(peer)) return;
     peer.slow = true;
     shareState(); // also makes the server look for people who are gone
     if (mine.warned) return;
@@ -1642,8 +1788,8 @@ setInterval(() => { if (call && [...call.peers.values()].some((p) => p.slow)) sh
 function callStatus() {
   const peers = [...call.peers.values()];
   if (!call.joined) return "Joining…";
-  if (!peers.length) return "Waiting for others";
-  if (peers.some((p) => p.pc.connectionState === "connected")) return "Voice connected";
+  if (!peers.length) return call.ringing.size ? "Calling…" : "Waiting for others";
+  if (peers.some(linked)) return "Voice connected";
   return peers.every((p) => p.slow) ? "Can't connect" : "Connecting…";
 }
 
@@ -1680,6 +1826,7 @@ function dropPeer(from, conn) {
   const peer = from.peers.get(conn);
   if (!peer) return;
   clearTimeout(peer.timer);
+  closeRelay(peer);
   peer.pc.close();
   peer.audio.remove();
   stopListening(conn);
@@ -1711,6 +1858,11 @@ function setVideo(track, sharing) {
   shareState();
 }
 
+/** Only sound goes through the server; video needs the direct link. */
+function videoNote() {
+  if ([...call.peers.values()].some((p) => !direct(p) && relayed(p))) toast("A network is blocking video in this call, so some people can only hear you.");
+}
+
 function setSound(change) {
   Object.assign(prefs, change);
   applySound();
@@ -1732,6 +1884,7 @@ $("call-cam").onclick = async () => {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
     if (call !== mine) return stream.getTracks().forEach((t) => t.stop());
     setVideo(stream.getVideoTracks()[0], false);
+    videoNote();
   } catch {
     toast("Chatty can't use your camera. Check the browser's permission for this site.");
   }
@@ -1743,6 +1896,7 @@ $("call-screen").onclick = async () => {
     const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
     if (call !== mine) return stream.getTracks().forEach((t) => t.stop());
     setVideo(stream.getVideoTracks()[0], true);
+    videoNote();
   } catch (error) {
     if (error.name !== "NotAllowedError") toast("Screen sharing isn't available in this browser.");
   }
@@ -1789,7 +1943,9 @@ function renderStage() {
   if (stage.hidden) { tiles.clear(); stage.replaceChildren(); return; }
 
   const users = place.channel.voice;
-  for (const conn of [...tiles.keys()]) if (!users.some((u) => u.conn === conn)) tiles.delete(conn);
+  const ringing = inHere && place.dm ? place.dm.members.filter((m) => call.ringing.has(m.id)) : [];
+  const shown = new Set([...users.map((u) => u.conn), ...ringing.map((m) => `ring ${m.id}`)]);
+  for (const key of [...tiles.keys()]) if (!shown.has(key)) tiles.delete(key);
   const parts = users.map((u) => {
     let tile = tiles.get(u.conn);
     if (!tile) {
@@ -1809,12 +1965,18 @@ function renderStage() {
       if (track) tile.video.play().catch(() => {});
     }
     tile.video.hidden = !track;
-    const state = peer?.pc.connectionState;
     if (u.muted) tile.el.classList.remove("speaking");
     tile.label.textContent = called(u) + (mine ? " (you)" : "") + (u.muted ? ", muted" : "")
-      + (!peer || state === "connected" ? "" : peer.slow ? ", can't connect" : ", connecting…");
+      + (!peer || linked(peer) ? "" : peer.slow ? ", can't connect" : ", connecting…");
     return tile.el;
   });
+  for (const m of ringing) {
+    const key = `ring ${m.id}`;
+    if (!tiles.has(key)) {
+      tiles.set(key, { el: h("div", { class: "tile ringing" }, h("i", {}), h("i", {}), h("i", {}), face(m), h("p", {}, `Calling ${called(m)}…`)) });
+    }
+    parts.push(tiles.get(key).el);
+  }
   if (!users.length) parts.push(h("p", { class: "stage-note" }, inHere ? "Joining…" : "Nobody is here."));
   if (isVoice && !call) {
     parts.push(h("div", { class: "stage-note" }, h("button", { class: "primary", onclick: () => joinCall(current) }, "Join call")));

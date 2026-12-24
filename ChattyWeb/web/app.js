@@ -24,13 +24,104 @@ function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
     if (value === undefined || value === null || value === false) continue;
-    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    if (key === "key") el.$key = value;
+    else if (key === "fresh") el.$fresh = value;
+    else if (key.startsWith("on")) {
+      (el.$on ??= {})[key.slice(2)] = value;
+      el.addEventListener(key.slice(2), relayEvent);
+    }
     else if (key === "class") el.className = value;
     else if (key in el && typeof value !== "string") el[key] = value;
     else el.setAttribute(key, value === true ? "" : value);
   }
   el.append(...children.flat(Infinity).filter((c) => typeof c === "string" || c instanceof Node));
   return el;
+}
+
+// Handlers are looked up when the event happens, so patch() can swap them.
+function relayEvent(event) { return this.$on[event.type]?.call(this, event); }
+
+/**
+ * Like replaceChildren, but keeps the elements that are already there and only
+ * changes what differs. That lets them animate, and never swallows a click.
+ * Give items in a list a "key", so each one is followed when the order changes.
+ */
+function patch(parent, nodes, slide = false) {
+  const olds = [...parent.childNodes];
+  const fresh = nodes.flat(Infinity).filter((n) => n instanceof Node || (typeof n === "string" && n))
+    .map((n) => typeof n === "string" ? document.createTextNode(n) : n);
+  const staying = new Set(fresh);
+  const keyed = new Map(), loose = [];
+  for (const o of olds) if (!staying.has(o)) o.$key !== undefined ? keyed.set(o.$key, o) : loose.push(o);
+  const was = slide && !calm.matches ? new Map(olds.filter((o) => o.$key !== undefined).map((o) => [o, o.offsetTop])) : null;
+
+  const final = fresh.map((n) => {
+    if (n.parentNode === parent) return n;
+    let o;
+    if (n.$key !== undefined) { o = keyed.get(n.$key); keyed.delete(n.$key); }
+    else { const i = loose.findIndex((x) => alike(x, n)); if (i >= 0) [o] = loose.splice(i, 1); }
+    if (!o || !alike(o, n)) return n;
+    morph(o, n);
+    return o;
+  });
+  const kept = new Set(final);
+  for (const o of olds) if (!kept.has(o)) o.remove();
+  final.forEach((n, i) => { if (parent.childNodes[i] !== n) parent.insertBefore(n, parent.childNodes[i] ?? null); });
+
+  if (was) for (const n of final) {
+    const by = was.has(n) ? was.get(n) - n.offsetTop : 0;
+    if (by) n.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], { duration: 380, easing: EASE });
+  }
+}
+const kindOf = (el) => el.getAttribute?.("class")?.split(" ")[0] ?? "";
+const alike = (a, b) => a.nodeName === b.nodeName && !a.$fresh && !b.$fresh && kindOf(a) === kindOf(b)
+  && Object.keys(a.$on ?? {}).join() === Object.keys(b.$on ?? {}).join();
+function morph(o, n) {
+  if (o.$keep) return;
+  if (o.nodeType === Node.TEXT_NODE) { if (o.data !== n.data) o.data = n.data; return; }
+  for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
+  for (const { name, value } of n.attributes) if (o.getAttribute(name) !== value) name === "style" ? o.style.cssText = value : o.setAttribute(name, value);
+  o.$on = n.$on;
+  patch(o, [...n.childNodes]);
+}
+
+// ---- motion ----------------------------------------------------------------
+// Most movement is in style.css. These are the parts that need measuring.
+
+const EASE = "cubic-bezier(.22, 1, .36, 1)";
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+
+/** Lets something settle into place after its contents changed. */
+function settle(el, x = 0, y = 10) {
+  if (calm.matches || document.hidden) return;
+  el.animate([{ opacity: 0, transform: `translate(${x}px, ${y}px)` }, { opacity: 1, transform: "none" }], { duration: 380, easing: EASE });
+}
+
+const glider = (box) => box.$glider ?? "";
+
+/** Moves the highlight behind the chosen item, sliding if it was already showing. */
+function glide(box, chosen) {
+  let glider = box.$glider;
+  if (!glider) { glider = box.$glider = h("i", { class: "glider", "aria-hidden": "true" }); glider.$keep = true; }
+  if (glider.parentNode !== box) box.prepend(glider);
+  if (!chosen?.offsetWidth) { glider.classList.remove("on"); return; }
+  let x = 0, y = 0;
+  for (let el = chosen; el && el !== box; el = el.offsetParent) { x += el.offsetLeft; y += el.offsetTop; }
+  const jump = !glider.classList.contains("on");
+  if (jump) glider.style.transition = "none";
+  glider.style.transform = `translate(${x}px, ${y}px)`;
+  glider.style.width = `${chosen.offsetWidth}px`;
+  glider.style.height = `${chosen.offsetHeight}px`;
+  glider.classList.add("on");
+  if (jump) { glider.offsetWidth; glider.style.transition = ""; }
+}
+
+let gliding = 0; // while the messages are scrolling by themselves
+function toBottom(smooth) {
+  const log = $("log");
+  const move = smooth && !calm.matches && !document.hidden;
+  if (move) gliding = Date.now() + 700;
+  log.scrollTo({ top: log.scrollHeight, behavior: move ? "smooth" : "instant" });
 }
 
 function icon(name) {
@@ -46,11 +137,10 @@ function icon(name) {
 const iconButton = (name, label, onclick, extra = {}) =>
   h("button", { type: "button", class: "icon-button", title: label, "aria-label": label, onclick, ...extra }, icon(name));
 
-// Keep in step with the permission bits in worker/chat.js.
-const PERMS = [
-  [1, "Manage server"], [2, "Manage channels"], [4, "Manage roles"],
-  [8, "Delete messages"], [16, "Mute people"], [32, "Kick people"], [64, "Ban people"],
-];
+// What a role can allow. Keep in step with the permission bits in worker/chat.js.
+// Roles (4), deleting others' messages (8), muting (16), kicking (32) and
+// banning (64) belong to the server's owner alone.
+const PERMS = [[1, "Manage server"], [2, "Manage channels"]];
 const OWNER = 128;
 
 let me = null;
@@ -93,7 +183,7 @@ function setAuthMode(create) {
   $("auth-error").textContent = "";
 }
 
-$("auth-switch").onclick = () => setAuthMode(!creating);
+$("auth-switch").onclick = () => { setAuthMode(!creating); settle($("auth-title"), creating ? 16 : -16, 0); settle($("auth-text"), creating ? 24 : -24, 0); };
 $("auth-form").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
@@ -280,8 +370,8 @@ const handlers = {
     if (isNew) place.channel.last_id = msg.id;
     if (msg.channel_id === current) {
       const at = messages.findIndex((m) => m.id === msg.id);
-      if (at >= 0) messages[at] = msg;
-      else if (isNew) messages.push(msg);
+      if (at >= 0) messages[at] = Object.assign(msg, { arrived: messages[at].arrived });
+      else if (isNew) messages.push(Object.assign(msg, { arrived: true }));
       typing.delete(msg.user_id);
       drawTyping();
       drawMessages();
@@ -297,7 +387,12 @@ const handlers = {
   "msg.gone"({ channel, id }) {
     if (channel !== current) return;
     messages = messages.filter((m) => m.id !== id);
-    drawMessages();
+    const row = [...$("log").children].find((el) => el.$key === id);
+    if (!row || calm.matches || document.hidden) return drawMessages();
+    row.style.overflow = "clip";
+    const height = `${row.offsetHeight}px`;
+    row.animate([{ opacity: 1, height }, { opacity: 0, height, transform: "translateX(-12px)", offset: 0.5 }, { opacity: 0, height: 0, margin: 0, padding: 0 }], { duration: 320, easing: EASE });
+    setTimeout(drawMessages, 310); // a timer, since animations stop while the window is covered
   },
   typing({ channel, user }) {
     if (channel !== current) return;
@@ -346,13 +441,16 @@ function render() {
   renderCallBar();
 }
 
+/** The color that stands for someone who has no picture. */
+const toneOf = (id) => `hsl(${(id * 67) % 360} 46% 44%)`;
+
 /** Someone's round picture, or their initials, with an optional online dot. */
 function face(p, online) {
   const avatar = known.get(p.id)?.avatar;
   const el = h("span", { class: "face", "aria-hidden": "true" },
     avatar ? h("img", { src: `/files/${avatar}`, alt: "" }) : h("span", {}, [...called(p)].slice(0, 2).join("").toUpperCase()),
     online !== undefined && h("i", { class: `dot${online ? " on" : ""}` }));
-  if (!avatar) el.firstChild.style.background = `hsl(${(p.id * 67) % 360} 42% 42%)`;
+  if (!avatar) el.firstChild.style.backgroundColor = toneOf(p.id);
   return el;
 }
 /** A server's picture, or the first letters of its name. */
@@ -375,17 +473,18 @@ const requestsIn = () => friends.filter((f) => f.state === "in").length;
 
 // The column of round buttons on the far left.
 function renderRail() {
-  const item = (label, selected, unread, onclick, content, count = 0, extra = "") => h("button", {
+  const item = (key, label, selected, unread, onclick, content, count = 0, extra = "") => h("button", {
+    key,
     class: `server${extra}`, title: label, "aria-label": count ? `${label}, ${count} new` : unread ? `${label}, unread messages` : label,
     "aria-current": String(selected), onclick,
   }, content, unread && h("i", { class: "unread-pill" }), count > 0 && h("span", { class: "number" }, count > 99 ? "99+" : String(count)));
   const chats = [...dms.values()];
-  $("rail").replaceChildren(
-    item("Direct messages", view === null, chats.some(isUnread), () => show(null), h("img", { src: "/icon-256.png", alt: "" }), requestsIn() + mentionsIn(chats), " pictured"),
+  patch($("rail"), [
+    item("home", "Direct messages", view === null, chats.some(isUnread), () => show(null), h("img", { src: "/icon-256.png", alt: "" }), requestsIn() + mentionsIn(chats), " pictured"),
     h("hr"),
-    ...[...servers.values()].map((x) => item(x.name, view === x.id, x.channels.some(isUnread), () => show(x.id), serverFace(x), mentionsIn(x.channels), x.icon ? " pictured" : "")),
-    item("Add a server", false, false, () => openDialog("d-add"), icon("plus"), 0, " extra"),
-    item("Browse public servers", false, false, browse, icon("compass"), 0, " extra"));
+    ...[...servers.values()].map((x) => item(x.id, x.name, view === x.id, x.channels.some(isUnread), () => show(x.id), serverFace(x), mentionsIn(x.channels), x.icon ? " pictured" : "")),
+    item("add", "Add a server", false, false, () => openDialog("d-add"), icon("plus"), 0, " extra"),
+    item("browse", "Browse public servers", false, false, browse, icon("compass"), 0, " extra")]);
 }
 
 /** Switches the channel column to a server, or to direct messages. */
@@ -400,14 +499,23 @@ function heading(title, label, onclick) {
   return h("div", { class: "heading" }, h("h2", {}, title), onclick && iconButton("plus", label, onclick));
 }
 
+let treeOf; // which server the channel column last showed
 function renderTree() {
+  drawTree();
+  const tree = $("tree"), moved = treeOf !== view;
+  if (moved) tree.$glider?.classList.remove("on");
+  glide(tree, tree.querySelector('[aria-current="true"]'));
+  if (moved && treeOf !== undefined) settle(tree, -14, 0);
+  treeOf = view;
+}
+function drawTree() {
   const server = servers.get(view);
   if (!server) {
-    $("panel-top").replaceChildren(h("button", { class: "find", onclick: () => openDialog("d-dm") }, "Find or start a conversation"));
+    patch($("panel-top"), [h("button", { class: "find", onclick: () => openDialog("d-dm") }, icon("search"), h("span", {}, "Find or start a conversation"))]);
     const list = [...dms.values()].sort((a, b) => b.last_id - a.last_id);
     const waiting = requestsIn();
-    $("tree").replaceChildren(
-      h("button", { class: "chat nav", "aria-current": String(!current), onclick: () => open(null) },
+    patch($("tree"), [glider($("tree")),
+      h("button", { key: "friends", class: "chat nav", "aria-current": String(!current), onclick: () => open(null) },
         icon("friend"), h("span", { class: "two" }, "Friends"), waiting > 0 && h("span", { class: "number" }, String(waiting))),
       h("hr"),
       heading("Direct messages", "New message", () => openDialog("d-dm")),
@@ -416,57 +524,57 @@ function renderTree() {
         const note = d.voice.length ? "In call" : d.group ? `${d.members.length} ${d.members.length === 1 ? "member" : "members"}` : statusOf(other);
         const count = mentionsIn([d]);
         return h("button", {
-          class: `chat${isUnread(d) ? " unread" : ""}`, "aria-current": String(d.id === current), onclick: () => open(d.id),
+          key: d.id, class: `chat${isUnread(d) ? " unread" : ""}`, "aria-current": String(d.id === current), onclick: () => open(d.id),
         }, d.group ? groupFace() : face(other, other.online),
         h("span", { class: "two" }, h("span", {}, dmName(d)), note && h("small", { class: d.voice.length ? "live" : "" }, note)),
         count ? h("span", { class: "number", "aria-label": `${count} new` }, String(count)) : isUnread(d) && h("i", { class: "badge", role: "img", "aria-label": "Unread messages" }));
       }),
-      list.length ? "" : h("p", { class: "empty" }, "No conversations yet. Start one with a friend's username."));
+      list.length ? "" : h("p", { class: "empty" }, "No conversations yet. Start one with a friend's username.")], true);
     return;
   }
 
-  $("panel-top").replaceChildren(h("button", { class: "server-name", "aria-haspopup": "menu", "aria-expanded": String(!$("server-menu").hidden), onclick: toggleServerMenu }, h("span", {}, server.name), icon("down")));
+  patch($("panel-top"), [h("button", { class: "server-name", "aria-haspopup": "menu", "aria-expanded": String(!$("server-menu").hidden), onclick: toggleServerMenu }, h("span", {}, server.name), icon("down"))]);
   const manage = server.perms & 2;
   const channels = (kind) => server.channels.filter((c) => c.kind === kind).map((c) => [
-    h("div", { class: "channel-row" },
+    h("div", { key: c.id, class: "channel-row" },
       h("button", {
         class: `channel${isUnread(c) ? " unread" : ""}`, "aria-current": String(c.id === current), onclick: () => open(c.id),
       }, icon(c.role_id ? "lock" : kind === "text" ? "hash" : "speaker"), h("span", {}, c.name)),
       mentionsIn([c]) > 0 && h("span", { class: "number" }, String(mentionsIn([c]))),
       manage && iconButton("gear", `Edit ${c.name}`, () => channelDialog(server, c))),
-    kind === "voice" && c.voice.map((v) => h("div", { class: "in-voice" }, face(v), h("span", {}, called(v)),
+    kind === "voice" && c.voice.map((v) => h("div", { key: `v${v.conn}`, class: "in-voice" }, face(v), h("span", {}, called(v)),
       v.video && icon("camera"), v.muted && icon("mic-off"))),
   ]);
-  $("tree").replaceChildren(h("div", {},
+  patch($("tree"), [glider($("tree")),
     heading("Text channels", "New text channel", manage ? () => channelDialog(server, null, "text") : null), channels("text"),
-    heading("Voice channels", "New voice channel", manage ? () => channelDialog(server, null, "voice") : null), channels("voice")));
+    heading("Voice channels", "New voice channel", manage ? () => channelDialog(server, null, "voice") : null), channels("voice")], true);
 }
 
 function renderTop() {
   const place = find(current);
   const server = servers.get(view);
   const title = !place ? server?.name ?? "Friends" : place.dm ? dmName(place.dm) : place.channel.name;
-  $("room-name").textContent = title;
-  $("room-icon").replaceChildren(!place ? icon(server ? "chat" : "friend") : place.dm ? place.dm.group ? icon("people") : icon("chat")
-    : icon(place.channel.role_id ? "lock" : place.channel.kind === "text" ? "hash" : "speaker"));
+  if ($("room-name").textContent !== title) { $("room-name").textContent = title; settle($("room-name"), -8, 0); }
+  patch($("room-icon"), [!place ? icon(server ? "chat" : "friend") : place.dm ? place.dm.group ? icon("people") : icon("chat")
+    : icon(place.channel.role_id ? "lock" : place.channel.kind === "text" ? "hash" : "speaker")]);
   const count = mentionsIn([...dms.values(), ...[...servers.values()].flatMap((x) => x.channels)]);
   document.title = `${count ? `(${count}) ` : ""}${place ? `${placeName(place)} · ` : ""}Chatty`;
   const actions = [];
   if (place) {
     if (place.dm && call?.channel !== current) {
       actions.push(iconButton("phone", place.channel.voice.length ? "Join call" : "Start call", () => joinCall(current),
-        place.channel.voice.length ? { class: "icon-button live" } : {}));
+        place.channel.voice.length ? { class: "icon-button live", key: "phone" } : { key: "phone" }));
     }
-    if (place.dm) actions.push(iconButton("add-person", place.dm.group ? "Add someone to this group" : "Start a group", () => addPeople(place.dm)));
+    if (place.dm) actions.push(iconButton("add-person", place.dm.group ? "Add someone to this group" : "Start a group", () => addPeople(place.dm), { key: "add" }));
     if (place.dm?.group) {
       actions.push(iconButton("exit", "Leave group", async () => {
         if (await confirmBox("Leave this group?", "You'll need someone to start a new group to get back in.", "Leave group")) attempt("dm.leave", { channel: current });
-      }));
+      }, { key: "exit" }));
     }
-    actions.push(iconButton("people", showPeople ? "Hide people" : "Show people", () => { showPeople = !showPeople; render(); }, { "aria-pressed": String(showPeople) }));
+    actions.push(iconButton("people", showPeople ? "Hide people" : "Show people", () => { showPeople = !showPeople; render(); }, { key: "people", "aria-pressed": String(showPeople) }));
   }
   if (!place && !server) actions.push(iconButton("plus", "New group or message", () => openDialog("d-dm")));
-  $("room-actions").replaceChildren(...actions);
+  patch($("room-actions"), actions);
 
   const canType = place && (place.dm || place.channel.kind === "text");
   $("composer").hidden = $("typing").hidden = !canType;
@@ -484,18 +592,20 @@ function renderFriends() {
   $("pending-count").textContent = waiting;
   for (const tab of $("friend-tabs").children) tab.setAttribute("aria-pressed", String(tab.dataset.tab === friendTab));
 
+  glide($("friend-tabs"), $("friend-tabs").querySelector('[aria-pressed="true"]:not(.primary)'));
+
   const adding = friendTab === "add";
   $("friend-form").hidden = !adding;
   const pending = friendTab === "pending";
   const all = friends.filter((f) => pending ? f.state !== "friend" : f.state === "friend" && (friendTab === "all" || f.online));
   $("friend-search").hidden = adding || !all.length;
   if (adding) {
-    $("friend-list").replaceChildren(h("div", { class: "elsewhere" },
+    patch($("friend-list"), [h("div", { class: "elsewhere" },
       h("h2", {}, "Meet people in a server"),
       h("p", {}, "Make a server for your friends, or join a public one."),
       h("div", { class: "row" },
         h("button", { onclick: () => openDialog("d-add") }, "Add a server"),
-        h("button", { onclick: browse }, "Browse public servers"))));
+        h("button", { onclick: browse }, "Browse public servers")))]);
   } else {
     const query = $("friend-query").value.trim().toLowerCase();
     const shown = all.filter((f) => `${f.name} ${called(f)}`.toLowerCase().includes(query));
@@ -504,11 +614,11 @@ function renderFriends() {
       : pending ? "There are no friend requests waiting."
       : friendTab === "all" || !friends.some((f) => f.state === "friend") ? "You haven't added any friends yet."
       : "None of your friends are online right now.";
-    $("friend-list").replaceChildren(
+    patch($("friend-list"), [
       all.length ? h("h2", {}, `${title} — ${shown.length}`) : "",
       ...shown.map(friendRow),
-      shown.length ? "" : h("div", { class: "nobody" }, h("p", {}, empty),
-        !all.length && !pending && h("button", { class: "primary", onclick: () => setFriendTab("add") }, "Add friend")));
+      shown.length ? "" : h("div", { class: "nobody" }, icon("bubble"), h("p", {}, empty),
+        !all.length && !pending && h("button", { class: "primary", onclick: () => setFriendTab("add") }, "Add friend"))], true);
   }
 
   // Friends who are in a voice room or call that you can also see.
@@ -517,11 +627,11 @@ function renderFriends() {
     const room = rooms.find((c) => c.voice.some((v) => v.id === f.id));
     return room ? [{ f, room, place: find(room.id) }] : [];
   });
-  $("active-list").replaceChildren(...active.map(({ f, room, place }) => h("button", { class: "card", onclick: () => open(room.id, false) },
+  patch($("active-list"), [...active.map(({ f, room, place }) => h("button", { key: f.id, class: "card", onclick: () => open(room.id, false) },
     face(f, f.online),
     h("span", { class: "two" }, h("span", {}, called(f)), h("small", {}, place.dm ? "In a call" : `In ${room.name}, ${place.server.name}`)),
-    icon("speaker"))));
-  if (!active.length) $("active-list").append(h("p", { class: "hint" }, "It's quiet for now. When a friend joins a voice channel you can see, they'll show up here."));
+    icon("speaker"))),
+  active.length ? "" : h("p", { class: "hint" }, "It's quiet for now. When a friend joins a voice channel you can see, they'll show up here.")], true);
 }
 
 function friendRow(f) {
@@ -529,7 +639,7 @@ function friendRow(f) {
   const about = [face(f, f.state === "friend" ? f.online : undefined),
     h("span", { class: "two" }, h("span", {}, called(f), called(f) !== f.name && h("small", { class: "aka" }, f.name)), h("small", {}, note))];
   const remove = () => attempt("friend.remove", { user: f.id });
-  return h("div", { class: "friend" },
+  return h("div", { key: f.id, class: "friend" },
     f.state === "friend" ? h("button", { class: "friend-main", onclick: () => startChat(f.name) }, about) : h("div", { class: "friend-main" }, about),
     f.state === "friend" ? [iconButton("chat", `Message ${f.name}`, () => startChat(f.name)), iconButton("dots", `More about ${f.name}`, () => memberDialog(f.id))]
       : f.state === "in" ? [iconButton("check", `Accept ${f.name}`, () => attempt("friend.accept", { user: f.id }), { class: "icon-button on" }), iconButton("cross", `Decline ${f.name}`, remove, { class: "icon-button off" })]
@@ -546,6 +656,7 @@ function setFriendTab(tab) {
   $("friend-query").value = "";
   showResult("");
   renderFriends();
+  settle($(tab === "add" ? "friend-form" : "friend-list"));
   if (tab === "add") $("friend-name").focus();
 }
 $("friend-tabs").onclick = (event) => {
@@ -585,7 +696,7 @@ function renderPeople() {
     if (statusOf(m)) notes.push(statusOf(m));
     if (m.muted_until > Date.now()) notes.push("Muted");
     if (blocked.has(m.id)) notes.push("Blocked");
-    return h("button", { class: `person${m.online ? "" : " off"}`, onclick: () => memberDialog(m.id, server?.id) },
+    return h("button", { key: m.id, class: `person${m.online ? "" : " off"}`, onclick: () => memberDialog(m.id, server?.id) },
       face(m, m.online),
       h("span", { class: "two" }, h("span", {}, role && roleDot(role), called(m), server?.owner_id === m.id && h("span", { class: "crown", title: "Server owner" }, icon("crown"))), notes.length > 0 && h("small", {}, notes.join(", "))));
   };
@@ -597,7 +708,7 @@ function renderPeople() {
     for (const r of server.roles) parts.push(...section(r.name, online.filter((m) => topRole(m) === r)));
     parts.push(...section("Online", online.filter((m) => !topRole(m))), ...section("Offline", list.filter((m) => !m.online)));
   }
-  $("people").replaceChildren(...parts);
+  patch($("people"), parts, true);
 }
 
 function roleDot(role) {
@@ -648,6 +759,7 @@ async function open(id, joinVoice = true, keepMenu = false) {
   render();
   fitDraft();
   if (!place) {
+    settle($("friends"));
     localStorage.removeItem("channel");
     return drawWelcome();
   }
@@ -665,6 +777,7 @@ async function open(id, joinVoice = true, keepMenu = false) {
     messages = [...page, ...messages.filter((m) => m.id > newest)];
     hasOlder = page.length === 50;
     drawMessages(true);
+    settle($("log"), 0, 14);
     markRead();
     if (matchMedia("(hover: hover)").matches && !document.querySelector("dialog[open]")) $("draft").focus();
   } catch (error) {
@@ -683,7 +796,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && me
 
 function drawWelcome() {
   if (!servers.has(view)) return; // the friends page is showing instead
-  $("log").replaceChildren(h("div", { class: "welcome" }, icon("chat"),
+  $("log").replaceChildren(h("div", { class: "welcome" }, icon("bubble"),
     h("h2", {}, "No text channels here yet"),
     h("p", {}, "Someone who manages channels can add one.")));
 }
@@ -747,11 +860,11 @@ function drawMessages(toEnd = false) {
   const log = $("log");
   const place = find(current);
   if (!place) return;
-  const atEnd = toEnd || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const atEnd = toEnd || Date.now() < gliding || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const editText = editing && log.querySelector(".edit textarea")?.value;
   const parts = [];
-  if (hasOlder) parts.push(h("button", { class: "older", onclick: loadOlder }, "Load older messages"));
-  else parts.push(h("div", { class: "start" },
+  if (hasOlder) parts.push(h("button", { key: "top", class: "older", onclick: loadOlder }, "Load older messages"));
+  else parts.push(h("div", { key: "top", class: "start" }, icon("bubble"),
     h("h2", {}, placeName(place)),
     h("p", {}, place.dm ? "This is the start of your conversation. Messages aren't end-to-end encrypted." : "This is the start of the channel.")));
 
@@ -759,14 +872,17 @@ function drawMessages(toEnd = false) {
   for (const m of messages) {
     const date = new Date(m.created);
     const newDay = !previous || new Date(previous.created).toDateString() !== date.toDateString();
-    if (newDay) parts.push(h("p", { class: "day" }, day.format(date)));
+    if (newDay) parts.push(h("p", { key: `day ${date.toDateString()}`, class: "day" }, day.format(date)));
     const first = newDay || previous.kind || previous.user_id !== m.user_id || m.created - previous.created > 300000;
     parts.push(drawMessage(m, first, date, place, editText));
     previous = m;
   }
   const scroll = log.scrollTop;
-  log.replaceChildren(...parts);
-  log.scrollTop = atEnd ? log.scrollHeight : scroll;
+  const last = messages.at(-1);
+  const arrived = Boolean(last?.arrived && ![...log.children].some((el) => el.$key === last.id));
+  patch(log, parts);
+  if (atEnd) toBottom(!toEnd && (arrived || Date.now() < gliding));
+  else log.scrollTop = scroll;
 }
 
 function drawMessage(m, first, date, place, editText) {
@@ -775,11 +891,11 @@ function drawMessage(m, first, date, place, editText) {
   const author = { id: m.user_id, name: m.name };
   const time = h("time", { datetime: date.toISOString() }, when(date));
   if (m.kind === "call") {
-    return h("article", { class: "msg note" }, icon("phone"), h("p", {}, h("b", {}, called(author)),
+    return h("article", { key: m.id, class: `msg note${m.arrived ? " new" : ""}` }, icon("phone"), h("p", {}, h("b", {}, called(author)),
       m.body ? ` started a call that lasted ${lasted(Number(m.body))}. ` : " started a call. ", time));
   }
   const forMe = !mine && (new RegExp(`(?<![\\w@])@(${me.name.replace(/[.-]/g, "\\$&")}(?![\\w-])|everyone\\b)`, "i")).test(m.body);
-  const row = h("article", { class: `msg${first ? " first" : ""}${forMe ? " for-me" : ""}` });
+  const row = h("article", { key: m.id, fresh: editing === m.id, class: `msg${first ? " first" : ""}${forMe ? " for-me" : ""}${m.arrived ? " new" : ""}` });
   if (first) {
     const member = place.server?.members.find((x) => x.id === m.user_id);
     const role = member && place.server.roles.find((r) => member.roles.includes(r.id));
@@ -847,6 +963,24 @@ function fitDraft() {
   box.style.height = "auto";
   box.style.height = `${box.scrollHeight + 2}px`;
 }
+new ResizeObserver(() => {
+  glide($("tree"), $("tree").querySelector('[aria-current="true"]'));
+  glide($("friend-tabs"), $("friend-tabs").querySelector('[aria-pressed="true"]:not(.primary)'));
+}).observe($("room"));
+let draftWidth = 0;
+new ResizeObserver(([box]) => {
+  if (box.contentRect.width === draftWidth) return;
+  draftWidth = box.contentRect.width;
+  fitDraft();
+}).observe($("draft"));
+
+// The newest message stays in view while the space for messages changes size.
+let following = true;
+$("log").addEventListener("scroll", () => {
+  const log = $("log");
+  following = Date.now() < gliding || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+}, { passive: true });
+new ResizeObserver(() => { if (following && Date.now() >= gliding) toBottom(false); }).observe($("log"));
 
 let lastTyping = 0;
 $("draft").oninput = () => {
@@ -883,7 +1017,7 @@ $("composer").onsubmit = async (event) => {
     }
     await ask("msg.send", { channel, body, image });
     if (attached === picture) attach(null);
-    $("log").scrollTop = $("log").scrollHeight;
+    if (current === channel) toBottom(true);
   } catch (error) {
     toast(error.message);
     // Give the text back so nothing is lost.
@@ -1011,9 +1145,9 @@ const typing = new Map();
 function drawTyping() {
   for (const [id, until] of typing) if (until < Date.now()) typing.delete(id);
   const names = [...typing.keys()].map((id) => called({ id, name: "Someone" }));
-  $("typing").textContent = !names.length ? ""
-    : names.length === 1 ? `${names[0]} is typing…`
-    : names.length < 4 ? `${names.join(", ")} are typing…` : "Several people are typing…";
+  const text = names.length === 1 ? `${names[0]} is typing`
+    : names.length < 4 ? `${names.join(", ")} are typing` : "Several people are typing";
+  patch($("typing"), names.length ? [h("span", { class: "dots", "aria-hidden": "true" }, h("i"), h("i"), h("i")), h("span", {}, text)] : []);
 }
 setInterval(drawTyping, 1000);
 
@@ -1194,7 +1328,7 @@ onForm("group", async (form) => {
 function profileCard(p, { avatar, online, extra } = {}) {
   const picture = face(p, online);
   if (avatar !== undefined) picture.firstChild.replaceWith(avatar ? h("img", { src: avatar, alt: "" }) : h("span", {}, [...(p.display || p.name)].slice(0, 2).join("").toUpperCase()));
-  if (picture.firstChild.tagName === "SPAN") picture.firstChild.style.background = `hsl(${(p.id * 67) % 360} 42% 42%)`;
+  if (picture.firstChild.tagName === "SPAN") picture.firstChild.style.background = toneOf(p.id);
   const since = p.created ? [h("h3", {}, "Member since"), h("p", {}, day.format(new Date(p.created)))] : [];
   return h("div", { class: "profile" }, banner(p.banner, `hsl(${(p.id * 67) % 360} 30% 34%)`), picture,
     p.status && h("p", { class: "bubble" }, p.status),
@@ -1392,10 +1526,10 @@ function serverDialog(id, page) {
   settingsFor = id;
   if (!$("d-server").open) openDialog("d-server");
   $("server-title").textContent = server.name;
-  $("server-pages").replaceChildren(...pages.map(([key, label]) => h("button", { "aria-current": String(key === page), onclick: () => serverDialog(id, key) }, label)));
+  $("server-pages").replaceChildren(...pages.map(([key, label]) => h("button", { "aria-current": String(key === page), onclick: () => { serverDialog(id, key); settle($("server-body")); } }, label)));
   $("server-pages").querySelector('[aria-current="true"]').focus();
   if (page === "roles") {
-    $("server-body").replaceChildren(h("h3", {}, "Roles"), h("p", { class: "hint" }, "Give someone a role by clicking their name."), h("div", { id: "role-list" }));
+    $("server-body").replaceChildren(h("h3", {}, "Roles"), h("p", { class: "hint" }, "Give someone a role by clicking their name. Only you, the owner, can give roles, delete other people's messages, mute, kick or ban."), h("div", { id: "role-list" }));
     return drawRoles();
   }
   if (page === "bans") {
@@ -1906,7 +2040,7 @@ $("call-where").onclick = () => open(call.channel);
 
 function setButton(id, name, label, on) {
   const button = $(id);
-  button.replaceChildren(icon(name));
+  patch(button, [icon(name)]);
   button.title = label;
   button.setAttribute("aria-label", label);
   button.classList.toggle("on", Boolean(on));
@@ -1914,7 +2048,7 @@ function setButton(id, name, label, on) {
 
 function renderCallBar() {
   const quiet = prefs.muted || prefs.deaf || Boolean(call && !call.mic);
-  $("self-who").replaceChildren(face(me, true), h("span", { class: "two" }, h("span", {}, called(me)), h("small", {}, statusOf(me) || "Online")));
+  patch($("self-who"), [face(me, true), h("span", { class: "two" }, h("span", {}, called(me)), h("small", {}, statusOf(me) || "Online"))]);
   setButton("self-mic", quiet ? "mic-off" : "mic", quiet ? "Unmute" : "Mute");
   setButton("self-ears", prefs.deaf ? "ears-off" : "ears", prefs.deaf ? "Undeafen" : "Deafen");
   $("self-mic").classList.toggle("off", quiet);
@@ -1951,7 +2085,8 @@ function renderStage() {
     if (!tile) {
       const label = h("p", {});
       const video = h("video", { autoplay: true, muted: true, playsInline: true });
-      tile = { el: h("div", { class: "tile" }, face(u), video, label), video, label, look: "" };
+      tile = { el: h("div", { key: `tile ${u.conn}`, class: "tile" }, face(u), video, label), video, label, look: "" };
+      tile.el.style.setProperty("--tone", toneOf(u.id));
       tiles.set(u.conn, tile);
     }
     const look = `${called(u)} ${known.get(u.id)?.avatar}`;
@@ -1973,7 +2108,9 @@ function renderStage() {
   for (const m of ringing) {
     const key = `ring ${m.id}`;
     if (!tiles.has(key)) {
-      tiles.set(key, { el: h("div", { class: "tile ringing" }, h("i", {}), h("i", {}), h("i", {}), face(m), h("p", {}, `Calling ${called(m)}…`)) });
+      const el = h("div", { key, class: "tile ringing" }, h("i", {}), h("i", {}), h("i", {}), face(m), h("p", {}, `Calling ${called(m)}…`));
+      el.style.setProperty("--tone", toneOf(m.id));
+      tiles.set(key, { el });
     }
     parts.push(tiles.get(key).el);
   }
@@ -1984,7 +2121,7 @@ function renderStage() {
   // Only touch the page when the set of tiles changes; moving a video pauses it.
   const now = [...stage.children];
   if (parts.length !== now.length || parts.some((p, i) => p !== now[i])) {
-    stage.replaceChildren(...parts);
+    patch(stage, parts);
     for (const tile of tiles.values()) if (tile.track) tile.video.play().catch(() => {});
   }
 }

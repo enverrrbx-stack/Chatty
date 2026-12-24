@@ -1,9 +1,23 @@
 "use strict";
 // The browser side of Chatty. Browsers only allow live connections, the
 // microphone and the camera through JavaScript, so this file connects the HTML
-// to the Rust server and to other people's browsers during calls.
+// to the server and to other people's browsers during calls.
 
 const $ = (id) => document.getElementById(id);
+
+// Names, pictures and statuses of everyone this page has heard about, so one
+// change shows up everywhere at once.
+const known = new Map();
+function learn(people) {
+  for (const p of people) {
+    if (p.display === undefined) continue;
+    const { name, display, avatar } = p;
+    known.set(p.id, { ...known.get(p.id), name, display, avatar, ...(p.status !== undefined && { status: p.status }) });
+  }
+}
+/** The name to show for someone: their display name, or else their username. */
+const called = (p) => known.get(p.id)?.display || known.get(p.id)?.name || p.name;
+const statusOf = (p) => known.get(p.id)?.status || "";
 
 /** Builds an element. Text is always inserted as text, never as HTML. */
 function h(tag, props = {}, ...children) {
@@ -32,7 +46,7 @@ function icon(name) {
 const iconButton = (name, label, onclick, extra = {}) =>
   h("button", { type: "button", class: "icon-button", title: label, "aria-label": label, onclick, ...extra }, icon(name));
 
-// Keep in step with the permission bits in src/app.rs.
+// Keep in step with the permission bits in worker/chat.js.
 const PERMS = [
   [1, "Manage server"], [2, "Manage channels"], [4, "Manage roles"],
   [8, "Delete messages"], [16, "Mute people"], [32, "Kick people"], [64, "Ban people"],
@@ -186,6 +200,7 @@ function receive(data) {
 const handlers = {
   ready(data) {
     me = data.me;
+    learn([me, ...data.friends, ...data.dms.flatMap((d) => d.members), ...data.servers.flatMap((x) => x.members)]);
     myConn = data.conn;
     ice = data.ice;
     servers = new Map(data.servers.map((s) => [s.id, s]));
@@ -202,10 +217,12 @@ const handlers = {
     useInviteFromLink();
   },
   server({ server }) {
+    learn(server.members);
     servers.set(server.id, server);
     if (current && !find(current)) open(null);
     render();
     if ($("d-server").open && settingsFor === server.id) drawRoles();
+    if (settingsSaved === server.id) redrawSettings();
     if ($("d-member").open && memberShown?.server === server.id) drawMember();
     arrive();
   },
@@ -219,22 +236,30 @@ const handlers = {
     if (current && !find(current)) open(null);
     render();
   },
-  dm({ dm }) { dms.set(dm.id, dm); render(); arrive(); },
+  dm({ dm }) { learn(dm.members); dms.set(dm.id, dm); render(); arrive(); },
   "dm.gone"({ id }) {
     dms.delete(id);
     if (current === id) open(null);
     render();
   },
   friends(data) {
-    const known = new Map(friends.map((f) => [f.id, f.state]));
+    const before = new Map(friends.map((f) => [f.id, f.state]));
     friends = data.friends;
+    learn(friends);
     for (const f of friends) {
-      if (f.state === "in" && !known.has(f.id)) toast(`${f.name} sent you a friend request.`);
-      if (f.state === "friend" && known.get(f.id) === "out") toast(`${f.name} accepted your friend request.`);
+      if (f.state === "in" && !before.has(f.id)) toast(`${called(f)} sent you a friend request.`);
+      if (f.state === "friend" && before.get(f.id) === "out") toast(`${called(f)} accepted your friend request.`);
     }
     render();
     if ($("d-member").open) drawMember();
   },
+  profile({ user }) {
+    learn([user]);
+    render();
+    if (current) drawMessages();
+    if ($("d-member").open && memberShown?.user === user.id) memberDialog(user.id, memberShown.server);
+  },
+  me(data) { me = data.me; },
   blocked({ user, on }) { on ? blocked.add(user) : blocked.delete(user); render(); },
   presence({ user, online }) {
     for (const place of [...servers.values(), ...dms.values()]) {
@@ -243,7 +268,8 @@ const handlers = {
     for (const f of friends) if (f.id === user && f.state === "friend") f.online = online;
     render();
   },
-  msg({ msg }) {
+  msg({ msg, mentions }) {
+    learn([{ ...msg, id: msg.user_id }]);
     const place = find(msg.channel_id);
     if (!place) return;
     const isNew = msg.id > place.channel.last_id;
@@ -252,13 +278,15 @@ const handlers = {
       const at = messages.findIndex((m) => m.id === msg.id);
       if (at >= 0) messages[at] = msg;
       else if (isNew) messages.push(msg);
-      typing.delete(msg.name);
+      typing.delete(msg.user_id);
       drawTyping();
       drawMessages();
       if (isNew) markRead();
     } else if (isNew && msg.user_id === me.id) {
       place.channel.read_id = msg.id;
     }
+    if (mentions.includes(me.id) && (msg.channel_id !== current || document.hidden)) place.channel.mentions++;
+    renderTop();
     renderRail();
     renderTree();
   },
@@ -267,9 +295,9 @@ const handlers = {
     messages = messages.filter((m) => m.id !== id);
     drawMessages();
   },
-  typing({ channel, name }) {
+  typing({ channel, user }) {
     if (channel !== current) return;
-    typing.set(name, Date.now() + 5000);
+    typing.set(user, Date.now() + 5000);
     drawTyping();
   },
   voice({ channel, users }) {
@@ -277,7 +305,7 @@ const handlers = {
     if (!place) return;
     const started = !place.channel.voice.length && users.length;
     place.channel.voice = users;
-    if (started && place.dm && users[0].id !== me.id) toast(`${users[0].name} started a call.`);
+    if (started && place.dm && users[0].id !== me.id) toast(`${called(users[0])} started a call.`);
     if (call?.channel === channel) syncPeers(users);
     render();
   },
@@ -296,7 +324,7 @@ function find(id) {
   return null;
 }
 
-const dmName = (dm) => dm.members.filter((m) => m.id !== me.id).map((m) => m.name).join(", ") || "Just you";
+const dmName = (dm) => dm.members.filter((m) => m.id !== me.id).map(called).join(", ") || "Just you";
 const placeName = ({ channel, dm }) => dm ? dmName(dm) : channel.kind === "text" ? `#${channel.name}` : channel.name;
 
 // ---- drawing ---------------------------------------------------------------
@@ -311,11 +339,21 @@ function render() {
   renderCallBar();
 }
 
-/** A round picture made from someone's initials, with an optional online dot. */
-function face(name, id, online) {
-  const el = h("span", { class: "face", "aria-hidden": "true" }, h("span", {}, name.slice(0, 2).toUpperCase()),
+/** Someone's round picture, or their initials, with an optional online dot. */
+function face(p, online) {
+  const avatar = known.get(p.id)?.avatar;
+  const el = h("span", { class: "face", "aria-hidden": "true" },
+    avatar ? h("img", { src: `/files/${avatar}`, alt: "" }) : h("span", {}, [...called(p)].slice(0, 2).join("").toUpperCase()),
     online !== undefined && h("i", { class: `dot${online ? " on" : ""}` }));
-  el.firstChild.style.background = `hsl(${(id * 67) % 360} 42% 42%)`;
+  if (!avatar) el.firstChild.style.background = `hsl(${(p.id * 67) % 360} 42% 42%)`;
+  return el;
+}
+/** A server's picture, or the first letters of its name. */
+const serverFace = (x) => x.icon ? h("img", { src: `/files/${x.icon}`, alt: "" }) : x.name.split(/\s+/).map((w) => [...w][0]).join("").slice(0, 3);
+/** Paints a banner in a color that gets lighter towards the bottom. */
+function banner(color, fallback = "#4a4d57") {
+  const el = h("div", { class: "banner" });
+  el.style.setProperty("--banner", color || fallback);
   return el;
 }
 function groupFace() {
@@ -324,23 +362,23 @@ function groupFace() {
 
 const isUnread = (c) => c.kind !== "voice" && c.last_id > c.read_id && c.id !== current;
 
+const mentionsIn = (channels) => channels.reduce((sum, c) => sum + (c.id === current && !document.hidden ? 0 : c.mentions), 0);
+
 const requestsIn = () => friends.filter((f) => f.state === "in").length;
 
 // The column of round buttons on the far left.
 function renderRail() {
-  const item = (label, selected, unread, onclick, content, extra = "") => h("button", {
-    class: `server${extra}`, title: label, "aria-label": unread ? `${label}, unread messages` : label,
+  const item = (label, selected, unread, onclick, content, count = 0, extra = "") => h("button", {
+    class: `server${extra}`, title: label, "aria-label": count ? `${label}, ${count} new` : unread ? `${label}, unread messages` : label,
     "aria-current": String(selected), onclick,
-  }, content, unread && h("i", { class: "unread-pill" }));
-  const waiting = requestsIn();
+  }, content, unread && h("i", { class: "unread-pill" }), count > 0 && h("span", { class: "number" }, count > 99 ? "99+" : String(count)));
+  const chats = [...dms.values()];
   $("rail").replaceChildren(
-    item(waiting ? `Direct messages, ${waiting} friend requests` : "Direct messages", view === null, [...dms.values()].some(isUnread), () => show(null),
-      [icon("chat"), waiting > 0 && h("span", { class: "number" }, String(waiting))]),
+    item("Direct messages", view === null, chats.some(isUnread), () => show(null), h("img", { src: "/icon-256.png", alt: "" }), requestsIn() + mentionsIn(chats), " pictured"),
     h("hr"),
-    ...[...servers.values()].map((s) => item(s.name, view === s.id, s.channels.some(isUnread), () => show(s.id),
-      s.name.split(/\s+/).map((w) => [...w][0]).join("").slice(0, 3))),
-    item("Add a server", false, false, () => openDialog("d-add"), icon("plus"), " extra"),
-    item("Browse public servers", false, false, browse, icon("compass"), " extra"));
+    ...[...servers.values()].map((x) => item(x.name, view === x.id, x.channels.some(isUnread), () => show(x.id), serverFace(x), mentionsIn(x.channels), x.icon ? " pictured" : "")),
+    item("Add a server", false, false, () => openDialog("d-add"), icon("plus"), 0, " extra"),
+    item("Browse public servers", false, false, browse, icon("compass"), 0, " extra"));
 }
 
 /** Switches the channel column to a server, or to direct messages. */
@@ -368,26 +406,28 @@ function renderTree() {
       heading("Direct messages", "New message", () => openDialog("d-dm")),
       ...list.map((d) => {
         const other = d.members.find((m) => m.id !== me.id);
-        const note = d.voice.length ? "In call" : d.group ? `${d.members.length} ${d.members.length === 1 ? "member" : "members"}` : "";
+        const note = d.voice.length ? "In call" : d.group ? `${d.members.length} ${d.members.length === 1 ? "member" : "members"}` : statusOf(other);
+        const count = mentionsIn([d]);
         return h("button", {
           class: `chat${isUnread(d) ? " unread" : ""}`, "aria-current": String(d.id === current), onclick: () => open(d.id),
-        }, d.group ? groupFace() : face(other.name, other.id, other.online),
+        }, d.group ? groupFace() : face(other, other.online),
         h("span", { class: "two" }, h("span", {}, dmName(d)), note && h("small", { class: d.voice.length ? "live" : "" }, note)),
-        isUnread(d) && h("i", { class: "badge", role: "img", "aria-label": "Unread messages" }));
+        count ? h("span", { class: "number", "aria-label": `${count} new` }, String(count)) : isUnread(d) && h("i", { class: "badge", role: "img", "aria-label": "Unread messages" }));
       }),
       list.length ? "" : h("p", { class: "empty" }, "No conversations yet. Start one with a friend's username."));
     return;
   }
 
-  $("panel-top").replaceChildren(h("button", { class: "server-name", onclick: () => serverDialog(server.id) }, h("span", {}, server.name), icon("down")));
+  $("panel-top").replaceChildren(h("button", { class: "server-name", "aria-haspopup": "menu", "aria-expanded": String(!$("server-menu").hidden), onclick: toggleServerMenu }, h("span", {}, server.name), icon("down")));
   const manage = server.perms & 2;
   const channels = (kind) => server.channels.filter((c) => c.kind === kind).map((c) => [
     h("div", { class: "channel-row" },
       h("button", {
         class: `channel${isUnread(c) ? " unread" : ""}`, "aria-current": String(c.id === current), onclick: () => open(c.id),
       }, icon(c.role_id ? "lock" : kind === "text" ? "hash" : "speaker"), h("span", {}, c.name)),
+      mentionsIn([c]) > 0 && h("span", { class: "number" }, String(mentionsIn([c]))),
       manage && iconButton("gear", `Edit ${c.name}`, () => channelDialog(server, c))),
-    kind === "voice" && c.voice.map((v) => h("div", { class: "in-voice" }, face(v.name, v.id), h("span", {}, v.name),
+    kind === "voice" && c.voice.map((v) => h("div", { class: "in-voice" }, face(v), h("span", {}, called(v)),
       v.video && icon("camera"), v.muted && icon("mic-off"))),
   ]);
   $("tree").replaceChildren(h("div", {},
@@ -402,13 +442,15 @@ function renderTop() {
   $("room-name").textContent = title;
   $("room-icon").replaceChildren(!place ? icon(server ? "chat" : "friend") : place.dm ? place.dm.group ? icon("people") : icon("chat")
     : icon(place.channel.role_id ? "lock" : place.channel.kind === "text" ? "hash" : "speaker"));
-  document.title = place ? `${placeName(place)} · Chatty` : "Chatty";
+  const count = mentionsIn([...dms.values(), ...[...servers.values()].flatMap((x) => x.channels)]);
+  document.title = `${count ? `(${count}) ` : ""}${place ? `${placeName(place)} · ` : ""}Chatty`;
   const actions = [];
   if (place) {
     if (place.dm && call?.channel !== current) {
       actions.push(iconButton("phone", place.channel.voice.length ? "Join call" : "Start call", () => joinCall(current),
         place.channel.voice.length ? { class: "icon-button live" } : {}));
     }
+    if (place.dm) actions.push(iconButton("add-person", place.dm.group ? "Add someone to this group" : "Start a group", () => addPeople(place.dm)));
     if (place.dm?.group) {
       actions.push(iconButton("exit", "Leave group", async () => {
         if (await confirmBox("Leave this group?", "You'll need someone to start a new group to get back in.", "Leave group")) attempt("dm.leave", { channel: current });
@@ -449,7 +491,7 @@ function renderFriends() {
         h("button", { onclick: browse }, "Browse public servers"))));
   } else {
     const query = $("friend-query").value.trim().toLowerCase();
-    const shown = all.filter((f) => f.name.toLowerCase().includes(query));
+    const shown = all.filter((f) => `${f.name} ${called(f)}`.toLowerCase().includes(query));
     const title = { online: "Online", all: "All friends", pending: "Pending" }[friendTab];
     const empty = all.length ? "No one matches that search."
       : pending ? "There are no friend requests waiting."
@@ -469,16 +511,16 @@ function renderFriends() {
     return room ? [{ f, room, place: find(room.id) }] : [];
   });
   $("active-list").replaceChildren(...active.map(({ f, room, place }) => h("button", { class: "card", onclick: () => open(room.id, false) },
-    face(f.name, f.id, f.online),
-    h("span", { class: "two" }, h("span", {}, f.name), h("small", {}, place.dm ? "In a call" : `In ${room.name}, ${place.server.name}`)),
+    face(f, f.online),
+    h("span", { class: "two" }, h("span", {}, called(f)), h("small", {}, place.dm ? "In a call" : `In ${room.name}, ${place.server.name}`)),
     icon("speaker"))));
   if (!active.length) $("active-list").append(h("p", { class: "hint" }, "It's quiet for now. When a friend joins a voice channel you can see, they'll show up here."));
 }
 
 function friendRow(f) {
-  const note = f.state === "in" ? "Wants to be your friend" : f.state === "out" ? "Request sent" : f.online ? "Online" : "Offline";
-  const about = [face(f.name, f.id, f.state === "friend" ? f.online : undefined),
-    h("span", { class: "two" }, h("span", {}, f.name), h("small", {}, note))];
+  const note = f.state === "in" ? "Wants to be your friend" : f.state === "out" ? "Request sent" : statusOf(f) || (f.online ? "Online" : "Offline");
+  const about = [face(f, f.state === "friend" ? f.online : undefined),
+    h("span", { class: "two" }, h("span", {}, called(f), called(f) !== f.name && h("small", { class: "aka" }, f.name)), h("small", {}, note))];
   const remove = () => attempt("friend.remove", { user: f.id });
   return h("div", { class: "friend" },
     f.state === "friend" ? h("button", { class: "friend-main", onclick: () => startChat(f.name) }, about) : h("div", { class: "friend-main" }, about),
@@ -533,16 +575,16 @@ function renderPeople() {
   const person = (m) => {
     const role = topRole(m);
     const notes = [];
-    if (server?.owner_id === m.id) notes.push("Owner");
+    if (statusOf(m)) notes.push(statusOf(m));
     if (m.muted_until > Date.now()) notes.push("Muted");
     if (blocked.has(m.id)) notes.push("Blocked");
     return h("button", { class: `person${m.online ? "" : " off"}`, onclick: () => memberDialog(m.id, server?.id) },
-      face(m.name, m.id, m.online),
-      h("span", { class: "two" }, h("span", {}, role && roleDot(role), m.name), notes.length > 0 && h("small", {}, notes.join(", "))));
+      face(m, m.online),
+      h("span", { class: "two" }, h("span", {}, role && roleDot(role), called(m), server?.owner_id === m.id && h("span", { class: "crown", title: "Server owner" }, icon("crown"))), notes.length > 0 && h("small", {}, notes.join(", "))));
   };
   const section = (title, items) => items.length ? [h("h2", {}, `${title} — ${items.length}`), ...items.map(person)] : [];
   const parts = narrow.matches ? [h("button", { onclick: closeDrawers }, "Close")] : [];
-  if (!server) parts.push(...section("Members", list));
+  if (!server) parts.push(...section("Members", list), h("button", { class: "invite", onclick: () => addPeople(place.dm) }, icon("add-person"), place.dm.group ? "Invite to group" : "Start a group"));
   else {
     const online = list.filter((m) => m.online);
     for (const r of server.roles) parts.push(...section(r.name, online.filter((m) => topRole(m) === r)));
@@ -570,7 +612,8 @@ $("scrim").onclick = closeDrawers;
 narrow.onchange = () => { if (me) { showPeople = !narrow.matches; closeDrawers(); } };
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-  if (!$("emoji").hidden) { $("emoji").hidden = true; $("draft").focus(); }
+  if (!$("server-menu").hidden) { $("server-menu").hidden = true; renderTree(); $("panel-top").firstChild.focus(); }
+  else if (!$("emoji").hidden) { $("emoji").hidden = true; $("draft").focus(); }
   else if (!$("scrim").hidden) closeDrawers();
 });
 function drawScrim() {
@@ -591,7 +634,8 @@ async function open(id, joinVoice = true, keepMenu = false) {
   hasOlder = false;
   typing.clear();
   drawTyping();
-  $("emoji").hidden = true;
+  $("emoji").hidden = $("mentions").hidden = $("server-menu").hidden = true;
+  attach(null);
   if (!keepMenu) closeDrawers();
   $("draft").value = drafts.get(current) || "";
   render();
@@ -610,6 +654,7 @@ async function open(id, joinVoice = true, keepMenu = false) {
     const page = await ask("msg.history", { channel: id });
     if (current !== id) return;
     const newest = page.at(-1)?.id ?? 0;
+    learn(page.map((m) => ({ ...m, id: m.user_id })));
     messages = [...page, ...messages.filter((m) => m.id > newest)];
     hasOlder = page.length === 50;
     drawMessages(true);
@@ -622,11 +667,12 @@ async function open(id, joinVoice = true, keepMenu = false) {
 
 function markRead() {
   const place = find(current);
-  if (!place || document.hidden || place.channel.read_id >= place.channel.last_id) return;
+  if (!place || document.hidden || (place.channel.read_id >= place.channel.last_id && !place.channel.mentions)) return;
   place.channel.read_id = place.channel.last_id;
+  place.channel.mentions = 0;
   ask("read", { channel: current }).catch(() => {});
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && me) markRead(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && me) { markRead(); renderTop(); renderRail(); renderTree(); } });
 
 function drawWelcome() {
   if (!servers.has(view)) return; // the friends page is showing instead
@@ -637,14 +683,27 @@ function drawWelcome() {
 
 // ---- messages --------------------------------------------------------------
 
-/** Turns **bold**, *italic*, `code` and links into elements. */
-function format(text) {
+/** Turns **bold**, *italic*, `code`, links and @mentions into elements. */
+function format(text, place) {
+  const people = place?.server?.members ?? place?.dm?.members ?? [];
   const out = [];
-  const pattern = /`([^`\n]+)`|\*\*([^\n]+?)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>"]+)/g;
+  const pattern = /`([^`\n]+)`|\*\*([^\n]+?)\*\*|\*([^*\n]+)\*|(https?:\/\/[^\s<>"]+)|(?<![\w@])@([\w.-]{2,24})/g;
   let from = 0;
   for (const m of text.matchAll(pattern)) {
+    let person = null, tag = m[5];
+    if (tag && tag !== "everyone") {
+      const match = () => people.find((p) => p.name.toLowerCase() === tag.toLowerCase());
+      person = match();
+      if (!person) { tag = tag.replace(/[.-]+$/, ""); person = match(); }
+      if (!person) continue;
+    }
     out.push(text.slice(from, m.index));
     from = m.index + m[0].length;
+    if (tag) {
+      from = m.index + 1 + tag.length;
+      out.push(person ? h("button", { class: "mention", onclick: () => memberDialog(person.id, place.server?.id) }, `@${called(person)}`) : h("span", { class: "mention" }, "@everyone"));
+      continue;
+    }
     if (m[1]) out.push(h("code", {}, m[1]));
     else if (m[2]) out.push(h("strong", {}, m[2]));
     else if (m[3]) out.push(h("em", {}, m[3]));
@@ -659,7 +718,23 @@ function format(text) {
 }
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const day = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const day = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "long", year: "numeric" });
+const shortDay = new Intl.DateTimeFormat(undefined, { dateStyle: "short" });
+function when(date) {
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) return clock.format(date);
+  now.setDate(now.getDate() - 1);
+  return date.toDateString() === now.toDateString() ? `Yesterday at ${clock.format(date)}` : `${shortDay.format(date)} ${clock.format(date)}`;
+}
+function lasted(seconds) {
+  if (seconds < 45) return "a few seconds";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return minutes < 2 ? "a minute" : `${minutes} minutes`;
+  const hours = Math.round(minutes / 60);
+  return hours < 2 ? "an hour" : `${hours} hours`;
+}
+// Only emoji, and not many: show them large.
+const onlyEmoji = (text) => text.length < 60 && /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f\s]+$/u.test(text);
 
 function drawMessages(toEnd = false) {
   const log = $("log");
@@ -678,7 +753,7 @@ function drawMessages(toEnd = false) {
     const date = new Date(m.created);
     const newDay = !previous || new Date(previous.created).toDateString() !== date.toDateString();
     if (newDay) parts.push(h("p", { class: "day" }, day.format(date)));
-    const first = newDay || previous.user_id !== m.user_id || m.created - previous.created > 300000;
+    const first = newDay || previous.kind || previous.user_id !== m.user_id || m.created - previous.created > 300000;
     parts.push(drawMessage(m, first, date, place, editText));
     previous = m;
   }
@@ -690,11 +765,22 @@ function drawMessages(toEnd = false) {
 function drawMessage(m, first, date, place, editText) {
   const mine = m.user_id === me.id;
   const canDelete = mine || (place.server && place.server.perms & 8);
-  const row = h("article", { class: `msg${first ? " first" : ""}` });
+  const author = { id: m.user_id, name: m.name };
+  const time = h("time", { datetime: date.toISOString() }, when(date));
+  if (m.kind === "call") {
+    return h("article", { class: "msg note" }, icon("phone"), h("p", {}, h("b", {}, called(author)),
+      m.body ? ` started a call that lasted ${lasted(Number(m.body))}. ` : " started a call. ", time));
+  }
+  const forMe = !mine && (new RegExp(`(?<![\\w@])@(${me.name.replace(/[.-]/g, "\\$&")}(?![\\w-])|everyone\\b)`, "i")).test(m.body);
+  const row = h("article", { class: `msg${first ? " first" : ""}${forMe ? " for-me" : ""}` });
   if (first) {
-    row.append(face(m.name, m.user_id), h("div", { class: "who" },
-      h("b", {}, m.name),
-      h("time", { datetime: date.toISOString() }, clock.format(date))));
+    const member = place.server?.members.find((x) => x.id === m.user_id);
+    const role = member && place.server.roles.find((r) => member.roles.includes(r.id));
+    const profile = () => memberDialog(m.user_id, member && place.server.id);
+    const name = h("button", { class: "name", onclick: profile }, called(author));
+    if (role) name.style.color = `color-mix(in oklab, ${role.color} 60%, white)`;
+    row.append(h("button", { class: "face-button", tabindex: "-1", "aria-label": `${called(author)}'s profile`, onclick: profile }, face(author)),
+      h("div", { class: "who" }, name, time));
   }
   if (editing === m.id) {
     const box = h("textarea", { rows: 2, maxlength: "2000", "aria-label": "Edit message" });
@@ -714,7 +800,17 @@ function drawMessage(m, first, date, place, editText) {
       h("button", { class: "primary", onclick: save }, "Save"), h("button", { onclick: stop }, "Cancel"))));
     return row;
   }
-  row.append(h("div", { class: "body" }, format(m.body), m.edited ? h("span", { class: "edited" }, " (edited)") : ""));
+  if (m.body || m.edited) row.append(h("div", { class: `body${onlyEmoji(m.body) ? " big" : ""}` }, format(m.body, place), m.edited ? h("span", { class: "edited" }, " (edited)") : ""));
+  if (m.image) {
+    const picture = h("img", { src: `/files/${m.image}`, alt: `Picture from ${called(author)}`, loading: "lazy" });
+    const scale = Math.min(1, 480 / (m.w || 480), 340 / (m.h || 340));
+    picture.width = Math.max(40, Math.round((m.w || 480) * scale));
+    picture.height = Math.max(40, Math.round((m.h || 340) * scale));
+    row.append(h("button", { class: "picture", title: "Open picture", onclick: () => {
+      $("big-picture").src = picture.src;
+      openDialog("d-picture");
+    } }, picture));
+  }
   if (mine || canDelete) {
     row.append(h("div", { class: "tools" },
       mine && iconButton("pencil", "Edit", () => { editing = m.id; drawMessages(); $("log").querySelector(".edit textarea")?.focus(); }),
@@ -730,6 +826,7 @@ async function loadOlder(event) {
   event.target.disabled = true;
   const page = await attempt("msg.history", { channel: id, before: messages[0]?.id });
   if (!page || current !== id) { event.target.disabled = false; return; }
+  learn(page.map((m) => ({ ...m, id: m.user_id })));
   const log = $("log");
   const fromEnd = log.scrollHeight - log.scrollTop;
   messages = [...page, ...messages];
@@ -747,12 +844,14 @@ function fitDraft() {
 let lastTyping = 0;
 $("draft").oninput = () => {
   fitDraft();
+  suggest();
   if ($("draft").value && Date.now() - lastTyping > 3000) {
     lastTyping = Date.now();
     ask("typing", { channel: current }).catch(() => {});
   }
 };
 $("draft").onkeydown = (event) => {
+  if (!$("mentions").hidden && pickSuggestion(event)) return;
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     $("composer").requestSubmit();
@@ -762,20 +861,132 @@ $("composer").onsubmit = async (event) => {
   event.preventDefault();
   const channel = current;
   const body = $("draft").value;
-  if (!body.trim()) return;
+  const picture = attached;
+  if (sending || (!body.trim() && !picture)) return;
   $("draft").value = "";
+  $("mentions").hidden = true;
   fitDraft();
   lastTyping = 0;
   try {
-    await ask("msg.send", { channel, body });
+    let image;
+    if (picture) {
+      sending = true;
+      $("composer").classList.add("busy");
+      image = await upload(picture);
+    }
+    await ask("msg.send", { channel, body, image });
+    if (attached === picture) attach(null);
     $("log").scrollTop = $("log").scrollHeight;
   } catch (error) {
     toast(error.message);
     // Give the text back so nothing is lost.
     if (current === channel && !$("draft").value) { $("draft").value = body; fitDraft(); }
     else if (current !== channel) drafts.set(channel, body);
+  } finally {
+    sending = false;
+    $("composer").classList.remove("busy");
   }
 };
+
+// ---- pictures --------------------------------------------------------------
+
+/** Makes a picture small enough to send. Short GIFs are left alone so they keep moving. */
+async function shrink(file, longest, square) {
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); } catch { throw new Error("That file isn't a picture Chatty can open."); }
+  const { width, height } = bitmap;
+  if (file.type === "image/gif" && file.size < 1000000) return { blob: file, w: width, h: height };
+  const side = Math.min(width, height);
+  const [sw, sh] = square ? [side, side] : [width, height];
+  const scale = Math.min(1, longest / Math.max(sw, sh));
+  const canvas = h("canvas");
+  canvas.width = Math.max(1, Math.round(sw * scale));
+  canvas.height = Math.max(1, Math.round(sh * scale));
+  canvas.getContext("2d").drawImage(bitmap, (width - sw) / 2, (height - sh) / 2, sw, sh, 0, 0, canvas.width, canvas.height);
+  const save = (type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  let blob = await save("image/webp", 0.85);
+  if (blob?.type !== "image/webp") blob = await save("image/jpeg", 0.85); // Safari
+  if (!blob) throw new Error("That picture couldn't be read. Try another one.");
+  return { blob, w: canvas.width, h: canvas.height };
+}
+async function upload({ blob, w, h: tall }) {
+  let response;
+  try { response = await fetch(`/api/upload?w=${w}&h=${tall}`, { method: "POST", body: blob }); } catch { throw new Error("The picture didn't upload. Check your connection and try again."); }
+  const result = await response.json().catch(() => ({ error: "The picture didn't upload. Try again." }));
+  if (!response.ok) throw new Error(result.error);
+  return result.id;
+}
+/** Asks for a picture file. */
+function choosePicture(then) {
+  const input = h("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp" });
+  input.onchange = () => { if (input.files[0]) then(input.files[0]); };
+  input.click();
+}
+
+let attached = null; // the picture waiting to be sent
+let sending = false;
+function attach(picture) {
+  if (attached) URL.revokeObjectURL(attached.url);
+  attached = picture;
+  if (picture) picture.url = URL.createObjectURL(picture.blob);
+  $("attached").hidden = !picture;
+  $("attached").replaceChildren(...(picture ? [h("img", { src: picture.url, alt: "Picture to send" }), iconButton("cross", "Remove picture", () => attach(null))] : []));
+}
+async function attachFile(file) {
+  const channel = current;
+  try {
+    const picture = await shrink(file, 1600);
+    if (current === channel) { attach(picture); $("draft").focus(); }
+  } catch (error) { toast(error.message); }
+}
+$("attach").onclick = () => choosePicture(attachFile);
+$("draft").onpaste = (event) => {
+  const file = [...event.clipboardData.files].find((f) => f.type.startsWith("image/"));
+  if (file) { event.preventDefault(); attachFile(file); }
+};
+$("room").ondragover = (event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); };
+$("room").ondrop = (event) => {
+  if (!event.dataTransfer.files.length) return;
+  event.preventDefault();
+  if (!$("composer").hidden) attachFile(event.dataTransfer.files[0]);
+};
+
+// ---- @mention suggestions --------------------------------------------------
+
+let suggested = 0;
+function suggest() {
+  const box = $("draft"), place = find(current);
+  const typed = /(?:^|[^\w@])@([\w.-]*)$/.exec(box.value.slice(0, box.selectionStart));
+  const all = !typed || !place ? [] : (place.server?.members ?? place.dm.members).filter((p) => p.id !== me.id);
+  const start = typed?.[1].toLowerCase();
+  const found = all.filter((p) => p.name.toLowerCase().startsWith(start) || called(p).toLowerCase().includes(start)).slice(0, 6);
+  if (typed && place?.server && place.server.perms & 1 && "everyone".startsWith(start)) found.push({ name: "everyone" });
+  suggested = 0;
+  $("mentions").hidden = !found.length;
+  $("mentions").replaceChildren(...found.map((p, i) => h("button", {
+    type: "button", role: "option", "aria-selected": String(!i), onmousedown: (event) => event.preventDefault(),
+    onclick() {
+      const end = box.selectionStart;
+      box.setRangeText(`@${p.name} `, end - typed[1].length - 1, end, "end");
+      $("mentions").hidden = true;
+      box.focus();
+      fitDraft();
+    },
+  }, p.id ? face(p, p.online) : icon("people"), h("span", {}, p.id ? called(p) : "@everyone"), h("small", {}, p.id ? p.name : "Notify the whole server"))));
+}
+/** Handles the keys that move through the suggestions. */
+function pickSuggestion(event) {
+  const options = [...$("mentions").children];
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    suggested = (suggested + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+    options.forEach((o, i) => o.setAttribute("aria-selected", String(i === suggested)));
+  } else if ((event.key === "Enter" && !event.shiftKey && !event.isComposing) || event.key === "Tab") options[suggested].click();
+  else if (event.key === "Escape") { $("mentions").hidden = true; event.stopPropagation(); }
+  else return false;
+  event.preventDefault();
+  return true;
+}
+$("draft").onblur = () => { $("mentions").hidden = true; };
 
 const EMOJI = [..."😀😂🤣😊😍😘😎🤔😅😭😡😱🥳😴🤯🙄👍👎👏🙏💪👋🤝👀🔥💯🎉🎮🎵⚽🍕☕💀👻🤖🐶🐱🐧🦆🌈⭐💙"];
 $("emoji").append(...EMOJI.map((e) => h("button", {
@@ -791,8 +1002,8 @@ $("emoji-button").onclick = () => { $("emoji").hidden = !$("emoji").hidden; };
 
 const typing = new Map();
 function drawTyping() {
-  for (const [name, until] of typing) if (until < Date.now()) typing.delete(name);
-  const names = [...typing.keys()];
+  for (const [id, until] of typing) if (until < Date.now()) typing.delete(id);
+  const names = [...typing.keys()].map((id) => called({ id, name: "Someone" }));
   $("typing").textContent = !names.length ? ""
     : names.length === 1 ? `${names[0]} is typing…`
     : names.length < 4 ? `${names.join(", ")} are typing…` : "Several people are typing…";
@@ -885,6 +1096,7 @@ onForm("dm", async (form) => {
 onForm("browse", async (form) => {
   const found = await ask("server.browse", { q: form.q.value });
   $("browse-list").replaceChildren(...found.map((s) => h("div", { class: "listing" },
+    h("span", { class: "server still" }, serverFace(s)),
     h("div", {}, h("strong", {}, s.name),
       h("div", { class: "hint" }, `${s.people} ${s.people === 1 ? "member" : "members"}`),
       s.description && h("div", {}, s.description)),
@@ -953,41 +1165,72 @@ function friendButton({ id, name }, act) {
   }, "Remove friend");
 }
 
-// One person: message, friend, block, roles and moderation.
-let memberShown = null;
+// Adding people to a group. From a two-person chat this starts a new group.
+let groupFor = null;
+function addPeople(dm) {
+  if (!dm.group) {
+    const other = dm.members.find((m) => m.id !== me.id);
+    const form = openDialog("d-dm").querySelector("form");
+    form.names.value = other ? `${other.name}, ` : "";
+    return form.names.focus();
+  }
+  groupFor = dm.id;
+  openDialog("d-group");
+}
+onForm("group", async (form) => {
+  const { name } = await ask("dm.add", { channel: groupFor, name: form.name.value });
+  $("d-group").close();
+  toast(`${name} was added to the group.`);
+});
+
+/** The card with someone's banner, picture and names. Used for profiles and previews. */
+function profileCard(p, { avatar, online, extra } = {}) {
+  const picture = face(p, online);
+  if (avatar !== undefined) picture.firstChild.replaceWith(avatar ? h("img", { src: avatar, alt: "" }) : h("span", {}, [...(p.display || p.name)].slice(0, 2).join("").toUpperCase()));
+  if (picture.firstChild.tagName === "SPAN") picture.firstChild.style.background = `hsl(${(p.id * 67) % 360} 42% 42%)`;
+  const since = p.created ? [h("h3", {}, "Member since"), h("p", {}, day.format(new Date(p.created)))] : [];
+  return h("div", { class: "profile" }, banner(p.banner, `hsl(${(p.id * 67) % 360} 30% 34%)`), picture,
+    p.status && h("p", { class: "bubble" }, p.status),
+    h("div", { class: "profile-text" }, h("h2", {}, p.display || p.name), h("p", { class: "hint" }, p.name), extra,
+      p.bio && [h("h3", {}, "Bio"), h("p", { class: "bio" }, p.bio)], since));
+}
+
+// One person: profile, message, friend, block, roles and moderation.
+let memberShown = null; // { user, server, profile }
 function memberDialog(user, server) {
-  memberShown = { user, server };
-  openDialog("d-member");
+  const again = memberShown?.user === user;
+  const shown = memberShown = { user, server, profile: again ? memberShown.profile : null };
+  if (!$("d-member").open) openDialog("d-member");
   drawMember();
+  ask("profile.get", { user }).then((profile) => {
+    if (memberShown !== shown) return;
+    shown.profile = profile;
+    drawMember();
+  }, () => {});
 }
 function drawMember() {
-  const { user, server: sid } = memberShown;
+  const { user, server: sid, profile } = memberShown;
   const server = servers.get(sid);
-  const member = (server ? server.members : [...(find(current)?.dm?.members ?? []), ...friends]).find((m) => m.id === user);
+  const member = server?.members.find((m) => m.id === user)
+    ?? [...(find(current)?.dm?.members ?? []), ...friends].find((m) => m.id === user) ?? profile ?? (known.has(user) ? { id: user, ...known.get(user) } : null);
   if (!member) return $("d-member").close();
   const act = async (op, d) => {
     const error = $("d-member").querySelector(":scope > .error");
     error.textContent = "";
-    try { await ask(op, d); drawMember(); } catch (problem) { error.textContent = problem.message; drawMember(); }
+    try { await ask(op, d); if (memberShown) drawMember(); } catch (problem) { error.textContent = problem.message; if (memberShown) drawMember(); }
   };
-  $("member-name").textContent = member.name;
-  const parts = [];
-  if (user === me.id) parts.push(h("p", {}, "This is you."));
-  else {
-    const isBlocked = blocked.has(user);
-    parts.push(h("div", { class: "row" },
-      h("button", {
-        class: "primary",
-        onclick() { $("d-member").close(); startChat(member.name); },
-      }, "Message"),
+  const isBlocked = blocked.has(user);
+  const buttons = user === me.id
+    ? h("div", { class: "row" }, h("button", { class: "primary", onclick() { $("d-member").close(); editProfile(); } }, "Edit profile"))
+    : h("div", { class: "row" },
+      h("button", { class: "primary", onclick() { $("d-member").close(); startChat(member.name); } }, "Message"),
       !isBlocked && friendButton(member, act),
-      h("button", { onclick: () => act("block", { user, on: !isBlocked }) }, isBlocked ? "Unblock" : "Block")));
-  }
-  if (server) {
+      h("button", { onclick: () => act("block", { user, on: !isBlocked }) }, isBlocked ? "Unblock" : "Block"));
+  const parts = [profileCard({ id: user, name: member.name, ...known.get(user), ...profile }, { online: member.online, extra: buttons })];
+  if (server && member.roles) {
     const perms = server.perms;
     const roles = server.roles.filter((r) => perms & 4 || member.roles.includes(r.id));
-    parts.push(h("h3", {}, "Roles"));
-    if (!roles.length) parts.push(h("p", { class: "hint" }, "Member"));
+    if (roles.length) parts.push(h("h3", {}, "Roles"));
     for (const r of roles) {
       parts.push(h("label", { class: "check" },
         h("input", {
@@ -1006,75 +1249,191 @@ function drawMember() {
         perms & 16 && !muted && [["10 minutes", 10], ["1 day", 1440]].map(([label, minutes]) =>
           h("button", { onclick: () => act("member.mute", { server: sid, user, minutes }) }, `Mute for ${label}`)),
         perms & 16 && muted && h("button", { onclick: () => act("member.mute", { server: sid, user, minutes: 0 }) }, "Unmute"),
-        perms & 32 && h("button", { class: "danger", onclick: remove("member.kick", `Kick ${member.name}?`, "They can come back with an invite.", "Kick") }, "Kick"),
-        perms & 64 && h("button", { class: "danger", onclick: remove("member.ban", `Ban ${member.name}?`, "They won't be able to come back until someone lifts the ban.", "Ban") }, "Ban")));
+        perms & 32 && h("button", { class: "danger", onclick: remove("member.kick", `Kick ${called(member)}?`, "They can come back with an invite.", "Kick") }, "Kick"),
+        perms & 64 && h("button", { class: "danger", onclick: remove("member.ban", `Ban ${called(member)}?`, "They won't be able to come back until someone lifts the ban.", "Ban") }, "Ban")));
     }
   }
   $("member-body").replaceChildren(...parts);
 }
 
-// Server details: invite, settings, roles, bans.
-let settingsFor = null;
-function serverDialog(id) {
-  settingsFor = id;
-  openDialog("d-server");
-  const s = servers.get(id);
-  $("server-title").textContent = s.name;
-  const link = h("input", { readonly: true, "aria-label": "Invite link", value: `${location.origin}/invite/${s.invite}`, onfocus: (e) => e.target.select() });
-  const parts = [
-    s.description && h("p", {}, s.description),
-    h("h3", {}, "Invite people"),
-    h("div", { class: "row" }, link,
-      h("button", {
-        async onclick() {
-          try { await navigator.clipboard.writeText(link.value); toast("Invite link copied."); }
-          catch { link.focus(); toast("Press Ctrl+C to copy the link."); }
-        },
-      }, "Copy link"),
-      s.perms & 1 && h("button", {
-        async onclick() {
-          if (!(await confirmBox("Make a new invite link?", "The old link will stop working.", "Make new link"))) return;
-          const made = await attempt("server.new_invite", { server: id });
-          if (made) link.value = `${location.origin}/invite/${made.invite}`;
-        },
-      }, "New link")),
-  ];
+/** A picture chooser for a form. value() uploads a new picture if there is one. */
+function pictureField(label, old, size, onchange) {
+  let picture = null, removed = false;
+  const remove = h("button", { type: "button", class: "danger", onclick() { picture = null; removed = true; sync(); } }, `Remove ${label}`);
+  const sync = () => { remove.hidden = !field.src(); onchange(); };
+  const field = {
+    src: () => picture?.url ?? (old && !removed ? `/files/${old}` : ""),
+    async value() {
+      if (picture) { picture.id ??= await upload(picture); return picture.id; }
+      return removed ? "" : old;
+    },
+    el: h("div", { class: "row" }, h("button", { type: "button", onclick: () => choosePicture(async (file) => {
+      try {
+        picture = await shrink(file, size, true);
+        picture.url = URL.createObjectURL(picture.blob);
+        sync();
+      } catch (error) { toast(error.message); }
+    }) }, `Change ${label}`), remove),
+  };
+  remove.hidden = !old;
+  return field;
+}
 
-  if (s.perms & 1) {
-    const form = h("form", {
-      async onsubmit(event) {
-        event.preventDefault();
-        const f = event.target;
-        const saved = await attempt("server.update", {
-          server: id, name: f.name.value, description: f.description.value,
-          public: f.public.checked, antispam: f.antispam.checked,
-        });
-        if (saved) { $("server-title").textContent = f.name.value; toast("Settings saved."); }
+// Your own profile, with a live preview beside it.
+function editProfile() {
+  openDialog("d-me");
+  const form = document.querySelector('[data-do="me"]');
+  const preview = () => $("me-preview").replaceChildren(profileCard({
+    ...me, display: form.display.value.trim(), status: form.status.value.trim(), bio: form.bio.value.trim(), banner: form.banner.value,
+  }, { avatar: avatar.src(), online: true }));
+  const avatar = pictureField("picture", me.avatar, 256, preview);
+  $("me-avatar").replaceChildren(avatar.el);
+  form.display.placeholder = me.name;
+  for (const key of ["display", "status", "bio"]) form[key].value = me[key];
+  form.banner.value = me.banner || "#5b6b8c";
+  form.oninput = preview;
+  form.avatarField = avatar;
+  preview();
+}
+onForm("me", async (form) => {
+  await ask("profile.update", { display: form.display.value, status: form.status.value, bio: form.bio.value, banner: form.banner.value, avatar: await form.avatarField.value() });
+  $("d-me").close();
+  toast("Profile saved.");
+});
+
+// The menu under a server's name.
+function toggleServerMenu() {
+  const menu = $("server-menu"), server = servers.get(view);
+  menu.hidden = !menu.hidden;
+  renderTree();
+  if (menu.hidden) return;
+  const p = server.perms;
+  const item = (name, label, action, extra = "") => h("button", { role: "menuitem", class: extra, onclick() { menu.hidden = true; renderTree(); action(); } }, h("span", {}, label), icon(name));
+  menu.replaceChildren(...[
+    item("add-person", "Invite people", () => inviteDialog(server.id)),
+    p & (1 | 4 | 64) && item("gear", "Server settings", () => serverDialog(server.id)),
+    p & 2 && item("plus", "Create channel", () => channelDialog(server, null, "text")),
+    item("pencil", "Edit your profile", editProfile),
+    item("check", "Mark as read", () => {
+      for (const c of server.channels) if (c.kind === "text" && (c.last_id > c.read_id || c.mentions)) {
+        c.read_id = c.last_id;
+        c.mentions = 0;
+        attempt("read", { channel: c.id });
+      }
+      render();
+    }),
+    h("hr"),
+    p & OWNER ? item("trash", "Delete server", () => leaveServer(server), "bad") : item("exit", "Leave server", () => leaveServer(server), "bad"),
+  ].filter(Boolean));
+  menu.firstChild.focus();
+}
+document.addEventListener("click", (event) => {
+  if ($("server-menu").hidden || event.target.closest("#server-menu, .server-name")) return;
+  $("server-menu").hidden = true;
+  if (servers.has(view)) renderTree();
+});
+$("server-menu").onkeydown = (event) => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const items = [...$("server-menu").querySelectorAll("button")];
+  items[(items.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+};
+
+async function leaveServer(server) {
+  const owner = server.perms & OWNER;
+  const sure = owner
+    ? await confirmBox(`Delete ${server.name}?`, "All its channels and messages will be deleted for good.", "Delete server")
+    : await confirmBox(`Leave ${server.name}?`, "You'll need an invite to come back unless it's public.", "Leave server");
+  if (sure) attempt(owner ? "server.delete" : "server.leave", { server: server.id });
+}
+
+function inviteDialog(id) {
+  const server = servers.get(id);
+  openDialog("d-invite");
+  $("invite-title").textContent = `Invite people to ${server.name}`;
+  const link = h("input", { readonly: true, "aria-label": "Invite link", value: `${location.origin}/invite/${server.invite}`, onfocus: (e) => e.target.select() });
+  $("invite-body").replaceChildren(h("div", { class: "row" }, link,
+    h("button", {
+      class: "primary",
+      async onclick() {
+        try { await navigator.clipboard.writeText(link.value); toast("Invite link copied."); }
+        catch { link.focus(); toast("Press Ctrl+C to copy the link."); }
       },
-    },
-      h("label", {}, "Name", h("input", { name: "name", required: true, maxlength: "50", value: s.name })),
-      h("label", {}, "Description", h("input", { name: "description", maxlength: "200", value: s.description })),
-      check("public", "Public: anyone can find and join it", s.public),
-      check("antispam", "Block messages that look like spam", s.antispam),
-      h("div", {}, h("button", { class: "primary" }, "Save settings")));
-    parts.push(h("h3", {}, "Settings"), form);
-  }
-  if (s.perms & 4) parts.push(h("h3", {}, "Roles"), h("div", { id: "role-list" }));
-  if (s.perms & 64) parts.push(h("h3", {}, "Banned people"), h("div", { id: "ban-list" }));
-
-  const owner = s.perms & OWNER;
-  parts.push(h("h3", {}, owner ? "Delete server" : "Leave server"), h("div", {}, h("button", {
-    class: "danger",
+    }, "Copy link")),
+  server.perms & 1 ? h("div", {}, h("button", {
     async onclick() {
-      const sure = owner
-        ? await confirmBox(`Delete ${s.name}?`, "All its channels and messages will be deleted for good.", "Delete server")
-        : await confirmBox(`Leave ${s.name}?`, "You'll need an invite to come back unless it's public.", "Leave server");
-      if (sure) attempt(owner ? "server.delete" : "server.leave", { server: id });
+      if (!(await confirmBox("Make a new invite link?", "The old link will stop working.", "Make new link"))) return;
+      const made = await attempt("server.new_invite", { server: id });
+      if (made) link.value = `${location.origin}/invite/${made.invite}`;
     },
-  }, owner ? "Delete server" : "Leave server")));
-  $("server-body").replaceChildren(...parts.filter(Boolean));
-  drawRoles();
-  if (s.perms & 64) drawBans();
+  }, "Make a new link")) : "");
+}
+
+// Server settings: a list of pages on the left, the chosen one on the right.
+const BANNERS = [["#e08ac6", "Pink"], ["#ff1f9c", "Magenta"], ["#ee2222", "Red"], ["#f0761f", "Orange"], ["#e8c22e", "Yellow"], ["#73358c", "Purple"], ["#0a9cff", "Blue"], ["#4fe3c8", "Mint"], ["#456e02", "Green"], ["#2a2a2a", "Black"]];
+let settingsFor = null;
+let settingsSaved = null;
+function redrawSettings() {
+  const id = settingsSaved;
+  settingsSaved = null;
+  if ($("d-server").open && settingsFor === id && $("server-body").querySelector(".with-preview")) serverDialog(id, "profile");
+}
+function serverDialog(id, page) {
+  const server = servers.get(id), p = server.perms;
+  const pages = [p & 1 && ["profile", "Server profile"], p & 4 && ["roles", "Roles"], p & 64 && ["bans", "Bans"]].filter(Boolean);
+  page ??= pages[0][0];
+  settingsFor = id;
+  if (!$("d-server").open) openDialog("d-server");
+  $("server-title").textContent = server.name;
+  $("server-pages").replaceChildren(...pages.map(([key, label]) => h("button", { "aria-current": String(key === page), onclick: () => serverDialog(id, key) }, label)));
+  $("server-pages").querySelector('[aria-current="true"]').focus();
+  if (page === "roles") {
+    $("server-body").replaceChildren(h("h3", {}, "Roles"), h("p", { class: "hint" }, "Give someone a role by clicking their name."), h("div", { id: "role-list" }));
+    return drawRoles();
+  }
+  if (page === "bans") {
+    $("server-body").replaceChildren(h("h3", {}, "Banned people"), h("div", { id: "ban-list" }));
+    return drawBans();
+  }
+
+  const sample = h("div", { class: "preview" });
+  const swatches = h("div", { class: "swatches", role: "radiogroup", "aria-label": "Banner color" }, BANNERS.map(([color, label]) => {
+    const el = h("label", { title: label }, h("input", { type: "radio", name: "banner", value: color, "aria-label": label, checked: color === (server.banner || "#2a2a2a") }), banner(color));
+    return el;
+  }));
+  const form = h("form", {
+    async onsubmit(event) {
+      event.preventDefault();
+      try {
+        await ask("server.update", {
+          server: id, name: form.name.value, description: form.description.value, banner: form.banner.value,
+          public: form.public.checked, antispam: form.antispam.checked, icon: await picture.value(),
+        });
+        toast("Settings saved.");
+        // The new settings arrive just after this reply, so redraw when they do.
+        settingsSaved = id;
+        if (servers.get(id) !== server) redrawSettings();
+      } catch (error) { toast(error.message); }
+    },
+  });
+  const draw = () => {
+    const online = server.members.filter((m) => m.online).length;
+    sample.replaceChildren(h("div", { class: "profile" }, banner(form.banner.value),
+      h("span", { class: "server still" }, picture.src() ? h("img", { src: picture.src(), alt: "" }) : serverFace({ name: form.name.value || "?" })),
+      h("div", { class: "profile-text" }, h("h2", {}, form.name.value), h("p", { class: "hint" }, `${online} online, ${server.members.length} ${server.members.length === 1 ? "member" : "members"}`),
+        server.created ? h("p", { class: "hint" }, `Made ${day.format(new Date(server.created))}`) : "", h("p", {}, form.description.value))));
+  };
+  const picture = pictureField("icon", server.icon, 256, draw);
+  form.append(h("label", {}, "Name", h("input", { name: "name", required: true, maxlength: "50", value: server.name })),
+    h("div", { class: "part" }, h("h3", {}, "Icon"), picture.el),
+    h("div", { class: "part" }, h("h3", {}, "Banner"), swatches),
+    h("label", {}, "Description", h("textarea", { name: "description", maxlength: "200", rows: 2, placeholder: "Tell people what this server is about." }, server.description)),
+    check("public", "Public: anyone can find and join it", server.public),
+    check("antispam", "Block messages that look like spam", server.antispam),
+    h("div", {}, h("button", { class: "primary" }, "Save changes")));
+  form.oninput = draw;
+  $("server-body").replaceChildren(h("div", { class: "with-preview" }, form, sample));
+  draw();
 }
 
 function check(name, label, on) {
@@ -1121,7 +1480,8 @@ async function drawBans() {
   const server = settingsFor;
   const bans = await attempt("ban.list", { server });
   if (!bans || !$("ban-list")) return;
-  $("ban-list").replaceChildren(...bans.map((b) => h("div", { class: "listing" }, h("div", {}, b.name),
+  learn(bans);
+  $("ban-list").replaceChildren(...bans.map((b) => h("div", { class: "listing" }, h("div", {}, called(b)),
     h("button", { async onclick() { await attempt("ban.remove", { server, user: b.id }); drawBans(); } }, "Lift ban"))));
   if (!bans.length) $("ban-list").append(h("p", { class: "hint" }, "Nobody is banned."));
 }
@@ -1332,7 +1692,7 @@ $("self-mic").onclick = () => {
   else setSound({ muted: true });
 };
 $("self-ears").onclick = () => setSound({ deaf: !prefs.deaf });
-$("self-gear").onclick = () => { openDialog("d-me"); $("me-name").textContent = me.name; };
+$("self-gear").onclick = $("self-who").onclick = editProfile;
 $("call-cam").onclick = async () => {
   if (call.video && !call.sharing) return setVideo(null);
   const mine = call;
@@ -1368,7 +1728,7 @@ function setButton(id, name, label, on) {
 
 function renderCallBar() {
   const quiet = prefs.muted || prefs.deaf || Boolean(call && !call.mic);
-  $("self-who").replaceChildren(face(me.name, me.id, true), h("span", { class: "two" }, h("span", {}, me.name), h("small", {}, "Online")));
+  $("self-who").replaceChildren(face(me, true), h("span", { class: "two" }, h("span", {}, called(me)), h("small", {}, statusOf(me) || "Online")));
   setButton("self-mic", quiet ? "mic-off" : "mic", quiet ? "Unmute" : "Mute");
   setButton("self-ears", prefs.deaf ? "ears-off" : "ears", prefs.deaf ? "Undeafen" : "Deafen");
   $("self-mic").classList.toggle("off", quiet);
@@ -1400,9 +1760,11 @@ function renderStage() {
     if (!tile) {
       const label = h("p", {});
       const video = h("video", { autoplay: true, muted: true, playsInline: true });
-      tile = { el: h("div", { class: "tile" }, face(u.name, u.id), video, label), video, label };
+      tile = { el: h("div", { class: "tile" }, face(u), video, label), video, label, look: "" };
       tiles.set(u.conn, tile);
     }
+    const look = `${called(u)} ${known.get(u.id)?.avatar}`;
+    if (tile.look !== look) { tile.look = look; tile.el.firstChild.replaceWith(face(u)); }
     const mine = u.conn === myConn;
     const peer = inHere && !mine ? call.peers.get(u.conn) : null;
     const track = !inHere ? null : mine ? call.video : u.video ? peer?.video?.getVideoTracks()[0] : null;
@@ -1414,7 +1776,7 @@ function renderStage() {
     tile.video.hidden = !track;
     const state = peer?.pc.connectionState;
     if (u.muted) tile.el.classList.remove("speaking");
-    tile.label.textContent = u.name + (mine ? " (you)" : "") + (u.muted ? ", muted" : "")
+    tile.label.textContent = called(u) + (mine ? " (you)" : "") + (u.muted ? ", muted" : "")
       + (state === "failed" ? ", can't connect" : peer && state !== "connected" ? ", connecting…" : "");
     return tile.el;
   });

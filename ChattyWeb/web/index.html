@@ -6,7 +6,11 @@
 <meta name="color-scheme" content="dark">
 <meta name="description" content="Chatty is a free place to talk with your people by text, voice and video, right in the browser.">
 <title>Chatty</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23f0713c' d='M4 5h24v17H14l-7 6v-6H4z'/%3E%3C/svg%3E">
+<link rel="icon" type="image/png" sizes="64x64" href="/icon-64.png">
+<link rel="apple-touch-icon" href="/icon-256.png">
+<meta property="og:title" content="Chatty">
+<meta property="og:description" content="A free place to talk with your people by text, voice and video, right in the browser.">
+<meta property="og:image" content="https://chatty.enverrrbx.workers.dev/icon-256.png">
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
@@ -41,11 +45,13 @@
   <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-add-person" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.500" fill="currentColor"/><path fill="currentColor" d="M3 20c0-4 3-6 7-6s7 2 7 6z"/><path d="M19 5v6M16 8h6"/></symbol>
+  <symbol id="i-crown" viewBox="0 0 24 24"><path fill="currentColor" d="m3 7 5 4 4-6 4 6 5-4-2 11H5z"/></symbol>
 </svg>
 
 <!-- Log in or sign up: always the first thing anyone sees -->
 <main id="auth" hidden>
-  <p class="logo"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg> Chatty</p>
+  <p class="logo"><img src="/icon-256.png" alt="" width="56" height="56"> Chatty</p>
   <form id="auth-form">
     <h1 id="auth-title"></h1>
     <p id="auth-text"></p>
@@ -71,6 +77,7 @@
     <nav id="rail" aria-label="Servers"></nav>
     <div id="panel">
       <header id="panel-top"></header>
+      <div id="server-menu" role="menu" aria-label="Server menu" hidden></div>
       <nav id="tree" aria-label="Channels and conversations"></nav>
       <section id="call" aria-label="Current call" hidden>
         <div class="call-top">
@@ -83,10 +90,10 @@
         </div>
       </section>
       <footer id="self">
-        <div id="self-who"></div>
+        <button type="button" id="self-who" title="Edit your profile"></button>
         <button type="button" class="icon-button" id="self-mic" title="Mute" aria-label="Mute"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg></button>
         <button type="button" class="icon-button" id="self-ears" title="Deafen" aria-label="Deafen"><svg class="icon" aria-hidden="true"><use href="#i-ears"/></svg></button>
-        <button type="button" class="icon-button" id="self-gear" title="Your account" aria-label="Your account"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
+        <button type="button" class="icon-button" id="self-gear" title="Your profile and account" aria-label="Your profile and account"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
       </footer>
     </div>
   </aside>
@@ -122,6 +129,9 @@
     <div id="log" role="log" aria-live="polite" tabindex="0"></div>
     <form id="composer" hidden>
       <div id="emoji" hidden></div>
+      <div id="mentions" role="listbox" aria-label="People to mention" hidden></div>
+      <div id="attached" hidden></div>
+      <button type="button" class="icon-button" id="attach" title="Send a picture" aria-label="Send a picture"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
       <textarea id="draft" rows="1" maxlength="2000" aria-label="Message"></textarea>
       <button type="button" class="icon-button" id="emoji-button" title="Emoji" aria-label="Emoji"><svg class="icon" aria-hidden="true"><use href="#i-smile"/></svg></button>
       <button class="icon-button" title="Send" aria-label="Send"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
@@ -141,10 +151,21 @@
 <div id="sound" hidden></div>
 
 <!-- Dialogs -->
-<dialog id="d-me">
-  <h2 id="me-name"></h2>
-  <p class="hint">People can message you with this username.</p>
-  <div class="row"><button class="danger" id="sign-out">Log out</button><button data-close>Close</button></div>
+<dialog id="d-me" class="wide">
+  <h2>Your profile</h2>
+  <div class="with-preview">
+    <form method="dialog" data-do="me">
+      <label>Display name <input name="display" maxlength="32" autocomplete="off"></label>
+      <div class="part"><h3>Picture</h3><div id="me-avatar"></div></div>
+      <label class="swatch">Banner color <input name="banner" type="color"></label>
+      <label>Status <input name="status" maxlength="60" autocomplete="off" placeholder="What are you up to?"></label>
+      <label>Bio <textarea name="bio" maxlength="190" rows="3"></textarea></label>
+      <p class="error" role="alert"></p>
+      <div class="row"><button class="primary">Save profile</button><button type="button" data-close>Cancel</button></div>
+    </form>
+    <div id="me-preview" class="preview"></div>
+  </div>
+  <div class="split"><button class="danger" id="sign-out">Log out</button></div>
 </dialog>
 
 <dialog id="d-add">
@@ -183,6 +204,28 @@
   </form>
 </dialog>
 
+<dialog id="d-group">
+  <form method="dialog" data-do="group">
+    <h2>Invite to group</h2>
+    <label>Username <input name="name" required maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <p class="hint">They'll be able to read the earlier messages in this group.</p>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="primary">Add to group</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="d-invite">
+  <h2 id="invite-title"></h2>
+  <p class="hint">Anyone with this link can join.</p>
+  <div id="invite-body"></div>
+  <button data-close>Close</button>
+</dialog>
+
+<dialog id="d-picture" aria-label="Picture">
+  <img id="big-picture" alt="Picture, full size">
+  <button data-close>Close</button>
+</dialog>
+
 <dialog id="d-channel">
   <form method="dialog" data-do="channel">
     <h2 id="channel-title">New channel</h2>
@@ -196,17 +239,16 @@
   </form>
 </dialog>
 
-<dialog id="d-member">
-  <h2 id="member-name"></h2>
+<dialog id="d-member" aria-label="Profile">
   <div id="member-body"></div>
   <p class="error" role="alert"></p>
   <button data-close>Close</button>
 </dialog>
 
-<dialog id="d-server" class="wide">
+<dialog id="d-server" class="wide" aria-labelledby="server-title">
   <h2 id="server-title"></h2>
+  <nav id="server-pages" aria-label="Settings pages"></nav>
   <div id="server-body"></div>
-  <p class="error" role="alert"></p>
   <button data-close>Close</button>
 </dialog>
 

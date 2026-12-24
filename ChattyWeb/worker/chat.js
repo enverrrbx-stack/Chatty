@@ -179,8 +179,9 @@ const color = (d) => (/^#[0-9a-f]{6}$/i.test(d.color) ? d.color : "#5b7a99");
  * transact(work) runs work, undoing its database changes if it throws.
  * size() is how many bytes the database uses.
  */
-export function createChat({ sql, transact, size }) {
+export function createChat({ sql, transact, size , relay = async () => null}) {
   const conns = new Map(); // id -> { id, user, name, write }
+  const STUN = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
   const voice = new Map(); // channel -> people in the call
   const recent = new Map();
   let outbox = null;       // events wait here until the database work succeeds
@@ -684,7 +685,7 @@ export function createChat({ sql, transact, size }) {
       dms: rows("SELECT channel_id FROM dm_members WHERE user_id=?1", c.user).map((m) => dmFor(m.channel_id, c.user)),
       friends: friendsOf(c.user),
       blocked: rows("SELECT blocked_id FROM blocks WHERE user_id=?1", c.user).map((b) => b.blocked_id),
-      ice: [{ urls: "stun:stun.l.google.com:19302" }],
+      ice: STUN,
     });
     if (first) presence(c.user, true);
     return c;
@@ -791,6 +792,14 @@ export function createChat({ sql, transact, size }) {
     return json(200, { id });
   }
 
+  /** How browsers can reach each other in a call. The relay helps when a network blocks direct calls. */
+  async function callServers(request) {
+    const user = userOf(request);
+    if (!user) return json(401, { error: "Not signed in." });
+    if (!allow(`ice:${user.id}`, 30, 600000)) return json(429, { error: "Too many calls. Wait a few minutes." });
+    return json(200, { ice: (await relay().catch((error) => { console.error("relay", error); })) ?? STUN });
+  }
+
   async function api(request) {
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/api/me") {
@@ -798,9 +807,10 @@ export function createChat({ sql, transact, size }) {
       return user ? json(200, user) : json(401, { error: "Not signed in." });
     }
     if (request.method === "GET" && path.startsWith("/files/")) return picture(request, path.slice(7));
-    if (request.method !== "POST" || !["/api/register", "/api/login", "/api/logout", "/api/upload"].includes(path)) return json(404, { error: "Not found." });
+    if (request.method !== "POST" || !["/api/register", "/api/login", "/api/logout", "/api/upload", "/api/ice"].includes(path)) return json(404, { error: "Not found." });
     if (!sameSite(request)) return json(403, { error: "Wrong origin." });
     if (path === "/api/upload") return upload(request);
+    if (path === "/api/ice") return callServers(request);
     if (path === "/api/logout") {
       run("DELETE FROM sessions WHERE token=?1", fingerprint(tokenOf(request)));
       return json(200, { ok: true }, cookie(request, "", 0));

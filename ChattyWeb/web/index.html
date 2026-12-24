@@ -81,7 +81,7 @@
       <nav id="tree" aria-label="Channels and conversations"></nav>
       <section id="call" aria-label="Current call" hidden>
         <div class="call-top">
-          <div><strong>Voice connected</strong><button id="call-where" class="link"></button></div>
+          <div><strong id="call-status" role="status"></strong><button id="call-where" class="link"></button></div>
           <button type="button" class="icon-button danger" id="call-leave" title="Leave call" aria-label="Leave call"><svg class="icon" aria-hidden="true"><use href="#i-hang"/></svg></button>
         </div>
         <div class="call-buttons">
@@ -111,6 +111,7 @@
         <button data-tab="add" class="primary">Add friend</button>
       </div>
       <div id="room-actions"></div>
+      <button type="button" class="icon-button leave" id="top-leave" title="Leave call" aria-label="Leave call" hidden><svg class="icon" aria-hidden="true"><use href="#i-hang"/></svg></button>
     </header>
     <section id="stage" aria-label="People in this call" hidden></section>
     <section id="friends" aria-label="Friends" hidden>

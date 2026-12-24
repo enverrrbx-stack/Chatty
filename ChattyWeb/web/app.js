@@ -1492,7 +1492,7 @@ $("d-member").onclose = () => { memberShown = null; };
 // Everyone in a room connects straight to everyone else (WebRTC). The server
 // only passes along the messages browsers need to find each other.
 
-let call = null; // { channel, mic, video, sharing, muted, peers }
+let call = null; // { channel, mic, video, sharing, muted, peers, joined, warned }
 
 const prefs = { muted: false, deaf: false };
 
@@ -1535,18 +1535,22 @@ async function joinCall(channel) {
   const mine = { channel, mic: null, video: null, sharing: false, muted: true, peers: new Map() };
   call = mine;
   render();
+  const relay = fetch("/api/ice", { method: "POST", signal: AbortSignal.timeout(5000) })
+    .then(async (r) => { if (r.ok) ice = (await r.json()).ice; }).catch(() => {});
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     mine.mic = stream.getAudioTracks()[0];
   } catch {
     toast("Chatty can't use your microphone, so you're joining to listen.");
   }
+  await relay;
   if (call !== mine) { mine.mic?.stop(); return; }
   applySound();
   if (mine.mic) listen(myConn, mine.mic);
   try {
     const { peers } = await ask("voice.join", { channel, muted: mine.muted });
     if (call !== mine) return;
+    mine.joined = true;
     for (const conn of peers) connectTo(conn);
     syncPeers(find(channel)?.channel.voice ?? []);
   } catch (error) {
@@ -1580,6 +1584,7 @@ function connectTo(conn) {
     audio: h("audio", { autoplay: true }), video: null, videoSender: null,
   };
   mine.peers.set(conn, peer);
+  watchPeer(mine, conn, peer);
   peer.audio.muted = prefs.deaf;
   $("sound").append(peer.audio);
 
@@ -1607,7 +1612,10 @@ function connectTo(conn) {
   };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === "failed") pc.restartIce();
+    if (pc.connectionState === "connected") { clearTimeout(peer.timer); peer.timer = null; peer.slow = false; }
+    else if (!peer.timer && !peer.slow) watchPeer(mine, conn, peer);
     renderStage();
+    renderCallBar();
   };
 
   if (mine.mic) pc.addTrack(mine.mic, new MediaStream([mine.mic]));
@@ -1616,11 +1624,34 @@ function connectTo(conn) {
   return peer;
 }
 
+/** Says so when the link to someone still isn't open after a while. */
+function watchPeer(mine, conn, peer) {
+  peer.timer = setTimeout(() => {
+    peer.timer = null;
+    if (call !== mine || mine.peers.get(conn) !== peer || peer.pc.connectionState === "connected") return;
+    peer.slow = true;
+    shareState(); // also makes the server look for people who are gone
+    if (mine.warned) return;
+    mine.warned = true;
+    toast("The call can't get through. One of your networks may be blocking it. Try other Wi-Fi or mobile data.");
+  }, 15000);
+}
+setInterval(() => { if (call && [...call.peers.values()].some((p) => p.slow)) shareState(); }, 30000);
+
+/** What the call bar says, based on the real links to other people. */
+function callStatus() {
+  const peers = [...call.peers.values()];
+  if (!call.joined) return "Joining…";
+  if (!peers.length) return "Waiting for others";
+  if (peers.some((p) => p.pc.connectionState === "connected")) return "Voice connected";
+  return peers.every((p) => p.slow) ? "Can't connect" : "Connecting…";
+}
+
 const signal = (to, data) => { ask("voice.signal", { to, data }).catch(() => {}); };
 
 // "Perfect negotiation": if both sides make an offer at once, one gives way.
 async function onSignal(conn, { description, candidate }) {
-  if (!call) return;
+  if (!call?.joined) return;
   const peer = call.peers.get(conn) ?? connectTo(conn);
   const { pc } = peer;
   try {
@@ -1648,6 +1679,7 @@ async function onSignal(conn, { description, candidate }) {
 function dropPeer(from, conn) {
   const peer = from.peers.get(conn);
   if (!peer) return;
+  clearTimeout(peer.timer);
   peer.pc.close();
   peer.audio.remove();
   stopListening(conn);
@@ -1715,7 +1747,7 @@ $("call-screen").onclick = async () => {
     if (error.name !== "NotAllowedError") toast("Screen sharing isn't available in this browser.");
   }
 };
-$("call-leave").onclick = leaveCall;
+$("call-leave").onclick = $("top-leave").onclick = leaveCall;
 $("call-where").onclick = () => open(call.channel);
 
 function setButton(id, name, label, on) {
@@ -1733,8 +1765,11 @@ function renderCallBar() {
   setButton("self-ears", prefs.deaf ? "ears-off" : "ears", prefs.deaf ? "Undeafen" : "Deafen");
   $("self-mic").classList.toggle("off", quiet);
   $("self-ears").classList.toggle("off", prefs.deaf);
-  $("call").hidden = !call;
+  $("call").hidden = $("top-leave").hidden = !call;
   if (!call) return;
+  const status = callStatus();
+  $("call-status").textContent = status;
+  $("call-status").className = status === "Voice connected" ? "" : status === "Can't connect" ? "bad" : "wait";
   const place = find(call.channel);
   $("call-where").textContent = place ? (place.server ? `${place.channel.name} / ${place.server.name}` : dmName(place.dm)) : "";
   const camera = Boolean(call.video && !call.sharing);
@@ -1777,7 +1812,7 @@ function renderStage() {
     const state = peer?.pc.connectionState;
     if (u.muted) tile.el.classList.remove("speaking");
     tile.label.textContent = called(u) + (mine ? " (you)" : "") + (u.muted ? ", muted" : "")
-      + (state === "failed" ? ", can't connect" : peer && state !== "connected" ? ", connecting…" : "");
+      + (!peer || state === "connected" ? "" : peer.slow ? ", can't connect" : ", connecting…");
     return tile.el;
   });
   if (!users.length) parts.push(h("p", { class: "stage-note" }, inHere ? "Joining…" : "Nobody is here."));

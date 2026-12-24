@@ -137,6 +137,9 @@ label.check { display: flex; align-items: center; gap: 8px; font-size: 16px; fon
 .call-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .call-top > div { min-width: 0; display: grid; justify-items: start; }
 .call-top strong { font-size: 14px; color: var(--live); }
+.call-top strong.wait { color: var(--quiet); }
+.call-top strong.bad { color: var(--bad); }
+.icon-button.leave, .icon-button.leave:hover { background: #c93a3a; color: #fff; }
 #call-where { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--quiet); }
 .call-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
 .call-buttons .icon-button { width: 100%; background: var(--bg); color: var(--ink); }

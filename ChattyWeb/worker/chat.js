@@ -417,18 +417,42 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
 
   const ROLES = [{ name: "Admin", color: "#c2410c", perms: GIVABLE }, { name: "VIP", color: "#0f766e", perms: 0 }];
   const CHANNELS = [{ name: "general", kind: "text" }, { name: "memes", kind: "text" }, { name: "Lounge", kind: "voice" }];
-  /** Makes a server owned by this person. A channel's role is a place in the list of roles. */
+  /** Adds roles and channels, except ones that were already there. A channel's role is a place in the list of roles. */
+  function addLayout(sid, roles, channels) {
+    const oldRoles = new Map(rows("SELECT id,name FROM roles WHERE server_id=?1", sid).map((r) => [r.name, r.id]));
+    const label = (name, kind, group) => JSON.stringify([name, kind, group]);
+    const oldChannels = new Set(rows("SELECT name,kind,category FROM channels WHERE server_id=?1", sid).map((ch) => label(ch.name, ch.kind, ch.category)));
+    const ids = roles.map((r) => {
+      const name = text(r, "name", "A role name", 30);
+      return oldRoles.get(name) ?? insert("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4) RETURNING id", sid, name, color(r), r.perms & GIVABLE);
+    });
+    for (const ch of channels) {
+      const kind = ch.kind === "voice" ? "voice" : "text", name = channelName(ch, kind), group = category(ch.category);
+      // A private channel must never turn public because its role went missing.
+      const only = ch.role == null ? null : ids[ch.role] ?? no("That server couldn't be copied. Try again.");
+      if (!oldChannels.has(label(name, kind, group))) run("INSERT INTO channels(server_id,name,kind,role_id,category) VALUES(?1,?2,?3,?4,?5)", sid, name, kind, only, group);
+    }
+  }
+  /** Clears what a new server starts with, but only what nobody has used. */
+  function dropStarters(sid) {
+    for (const { name, kind } of CHANNELS) {
+      for (const { id } of rows("SELECT id FROM channels WHERE server_id=?1 AND name=?2 AND kind=?3 AND category='' AND role_id IS NULL AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.channel_id=channels.id)", sid, name, kind)) {
+        if (!voice.has(id)) dropChannel(id);
+      }
+    }
+    for (const r of ROLES) run("DELETE FROM roles WHERE server_id=?1 AND name=?2 AND color=?3 AND NOT EXISTS(SELECT 1 FROM member_roles mr WHERE mr.role_id=roles.id) AND NOT EXISTS(SELECT 1 FROM channels c WHERE c.role_id=roles.id)", sid, r.name, r.color);
+  }
+  function layoutFrom(d) {
+    const list = (value, max) => (value === undefined ? [] : Array.isArray(value) && value.length <= max && value.every((x) => x && typeof x === "object") ? value : no("That server is too big to copy."));
+    return [list(d.roles, 251), list(d.channels, 500)];
+  }
+
+  /** Makes a server owned by this person. */
   function makeServer(c, d, roles, channels) {
     if (!allow(`create:${c.user}`, 10, 3600000)) no("You've made a lot of servers. Try again in an hour.");
     const sid = insert("INSERT INTO servers(name,owner_id,public,invite,created) VALUES(?1,?2,?3,?4,?5) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16), Date.now());
     run("INSERT INTO members(server_id,user_id) VALUES(?1,?2)", sid, c.user);
-    const ids = roles.map((r) => insert("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4) RETURNING id", sid, text(r, "name", "A role name", 30), color(r), r.perms & GIVABLE));
-    for (const ch of channels) {
-      const kind = ch.kind === "voice" ? "voice" : "text";
-      // A private channel must never turn public because its role went missing.
-      const only = ch.role == null ? null : ids[ch.role] ?? no("That server couldn't be copied. Try again.");
-      run("INSERT INTO channels(server_id,name,kind,role_id,category) VALUES(?1,?2,?3,?4,?5)", sid, channelName(ch, kind), kind, only, category(ch.category));
-    }
+    addLayout(sid, roles, channels);
     return sid;
   }
 
@@ -440,12 +464,23 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     },
     /** A new server laid out like one on Discord. The page reads Discord and sends the plan. */
     "server.copy"(c, d) {
-      const list = (value, max) => (value === undefined ? [] : Array.isArray(value) && value.length <= max && value.every((x) => x && typeof x === "object") ? value : no("That server is too big to copy."));
-      const roles = list(d.roles, 251), channels = list(d.channels, 500);
+      const [roles, channels] = layoutFrom(d);
       const sid = makeServer(c, { name: d.name }, roles.length ? roles : ROLES, channels.length ? channels : CHANNELS);
       run("UPDATE servers SET description=?2,icon=?3 WHERE id=?1", sid, loose(d.description, "The description", 200), usePicture(d.icon, c.user));
       syncServer(sid);
       return { server: sid };
+    },
+    /** Brings a Discord server's channels and roles into a server that already exists. */
+    "server.fill"(c, d) {
+      need(d.server, c.user, OWNER);
+      if (!allow(`create:${c.user}`, 10, 3600000)) no("You've copied a lot of servers. Try again in an hour.");
+      const [roles, channels] = layoutFrom(d);
+      if (!channels.length) no("That template has no channels to copy.");
+      dropStarters(d.server);
+      addLayout(d.server, roles, channels);
+      if (one("SELECT COUNT(*) AS n FROM channels WHERE server_id=?1", d.server).n > 500) no("That would be more than 500 channels.");
+      syncServer(d.server);
+      return { server: d.server };
     },
     "server.join": (c, d) => join((one("SELECT id FROM servers WHERE invite=?1", text(d, "invite", "The invite", 200)) ?? no("That invite doesn't work. Ask for a new one.")).id, c.user),
     "server.join_public": (c, d) => join((one("SELECT id FROM servers WHERE id=?1 AND public=1", d.server) ?? no("That server isn't public any more.")).id, c.user),

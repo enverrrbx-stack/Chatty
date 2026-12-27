@@ -138,6 +138,8 @@ const UPGRADES = [[
   "ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE messages ADD COLUMN image TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE reads ADD COLUMN mentions INTEGER NOT NULL DEFAULT 0",
+], [
+  "ALTER TABLE channels ADD COLUMN category TEXT NOT NULL DEFAULT ''",
 ]];
 
 const MAX_PICTURE = 1500000;       // bytes
@@ -245,7 +247,7 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
   const audience = (ch) => (ch.server_id === null
     ? rows("SELECT user_id FROM dm_members WHERE channel_id=?1", ch.id)
     : rows("SELECT m.user_id FROM members m JOIN servers s ON s.id=m.server_id WHERE m.server_id=?1 AND (?2 IS NULL OR s.owner_id=m.user_id OR EXISTS(SELECT 1 FROM member_roles mr JOIN roles r ON r.id=mr.role_id WHERE mr.user_id=m.user_id AND r.server_id=?1 AND (r.id=?2 OR (r.perms & 2)<>0)))", ch.server_id, ch.role_id)).map((r) => r.user_id);
-  const CHANNEL = "SELECT id,server_id,name,kind,role_id FROM channels WHERE id=?1";
+  const CHANNEL = "SELECT id,server_id,name,kind,role_id,category FROM channels WHERE id=?1";
   function channel(id, user) {
     const ch = one(CHANNEL, id);
     return ch && audience(ch).includes(user) ? ch : no("You can't open that channel.");
@@ -268,7 +270,7 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
   }
   function serverFor(sid, user, base) {
     const p = perms(sid, user);
-    const channels = rows("SELECT c.id,c.name,c.kind,c.role_id,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id,COALESCE((SELECT r.mentions FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS mentions FROM channels c WHERE c.server_id=?1 AND (c.role_id IS NULL OR ?3 OR EXISTS(SELECT 1 FROM member_roles mr WHERE mr.user_id=?2 AND mr.role_id=c.role_id)) ORDER BY c.kind,c.id", sid, user, Boolean(p & 2));
+    const channels = rows("SELECT c.id,c.name,c.kind,c.role_id,c.category,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.channel_id=c.id) AS last_id,COALESCE((SELECT r.last_id FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS read_id,COALESCE((SELECT r.mentions FROM reads r WHERE r.channel_id=c.id AND r.user_id=?2),0) AS mentions FROM channels c WHERE c.server_id=?1 AND (c.role_id IS NULL OR ?3 OR EXISTS(SELECT 1 FROM member_roles mr WHERE mr.user_id=?2 AND mr.role_id=c.role_id)) ORDER BY c.kind,c.id", sid, user, Boolean(p & 2));
     return { ...base, perms: p, channels: channels.map((c) => ({ ...c, voice: voiceList(c.id) })) };
   }
   function syncServer(sid) {
@@ -411,14 +413,37 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
     return one("SELECT id FROM roles WHERE id=?1 AND server_id=?2", d.role, sid) ? d.role : no("That role no longer exists.");
   }
 
+  const category = (value) => loose(value, "The category", 40).replace(/\s+/g, " ");
+
+  const ROLES = [{ name: "Admin", color: "#c2410c", perms: GIVABLE }, { name: "VIP", color: "#0f766e", perms: 0 }];
+  const CHANNELS = [{ name: "general", kind: "text" }, { name: "memes", kind: "text" }, { name: "Lounge", kind: "voice" }];
+  /** Makes a server owned by this person. A channel's role is a place in the list of roles. */
+  function makeServer(c, d, roles, channels) {
+    if (!allow(`create:${c.user}`, 10, 3600000)) no("You've made a lot of servers. Try again in an hour.");
+    const sid = insert("INSERT INTO servers(name,owner_id,public,invite,created) VALUES(?1,?2,?3,?4,?5) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16), Date.now());
+    run("INSERT INTO members(server_id,user_id) VALUES(?1,?2)", sid, c.user);
+    const ids = roles.map((r) => insert("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4) RETURNING id", sid, text(r, "name", "A role name", 30), color(r), r.perms & GIVABLE));
+    for (const ch of channels) {
+      const kind = ch.kind === "voice" ? "voice" : "text";
+      // A private channel must never turn public because its role went missing.
+      const only = ch.role == null ? null : ids[ch.role] ?? no("That server couldn't be copied. Try again.");
+      run("INSERT INTO channels(server_id,name,kind,role_id,category) VALUES(?1,?2,?3,?4,?5)", sid, channelName(ch, kind), kind, only, category(ch.category));
+    }
+    return sid;
+  }
+
   const ops = {
     "server.create"(c, d) {
-      if (!allow(`create:${c.user}`, 10, 3600000)) no("You've made a lot of servers. Try again in an hour.");
-      const sid = insert("INSERT INTO servers(name,owner_id,public,invite,created) VALUES(?1,?2,?3,?4,?5) RETURNING id", text(d, "name", "The server name", 50), c.user, Boolean(d.public), code(16), Date.now());
-      run("INSERT INTO members(server_id,user_id) VALUES(?1,?2)", sid, c.user);
-      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "Admin", "#c2410c", GIVABLE);
-      run("INSERT INTO roles(server_id,name,color,perms) VALUES(?1,?2,?3,?4)", sid, "VIP", "#0f766e", 0);
-      for (const [name, kind] of [["general", "text"], ["memes", "text"], ["Lounge", "voice"]]) run("INSERT INTO channels(server_id,name,kind) VALUES(?1,?2,?3)", sid, name, kind);
+      const sid = makeServer(c, d, ROLES, CHANNELS);
+      syncServer(sid);
+      return { server: sid };
+    },
+    /** A new server laid out like one on Discord. The page reads Discord and sends the plan. */
+    "server.copy"(c, d) {
+      const list = (value, max) => (value === undefined ? [] : Array.isArray(value) && value.length <= max && value.every((x) => x && typeof x === "object") ? value : no("That server is too big to copy."));
+      const roles = list(d.roles, 251), channels = list(d.channels, 500);
+      const sid = makeServer(c, { name: d.name }, roles.length ? roles : ROLES, channels.length ? channels : CHANNELS);
+      run("UPDATE servers SET description=?2,icon=?3 WHERE id=?1", sid, loose(d.description, "The description", 200), usePicture(d.icon, c.user));
       syncServer(sid);
       return { server: sid };
     },
@@ -457,14 +482,14 @@ export function createChat({ sql, transact, size , relay = async () => null}) {
       need(d.server, c.user, 2);
       const kind = d.kind === "voice" ? "voice" : "text";
       if (one("SELECT COUNT(*) AS n FROM channels WHERE server_id=?1", d.server).n >= 100) no("A server can have up to 100 channels.");
-      const id = insert("INSERT INTO channels(server_id,name,kind,role_id) VALUES(?1,?2,?3,?4) RETURNING id", d.server, channelName(d, kind), kind, channelRole(d, d.server));
+      const id = insert("INSERT INTO channels(server_id,name,kind,role_id,category) VALUES(?1,?2,?3,?4,?5) RETURNING id", d.server, channelName(d, kind), kind, channelRole(d, d.server), category(d.category));
       syncServer(d.server);
       return { channel: id };
     },
     "channel.update"(c, d) {
       const ch = channel(d.channel, c.user);
       need(ch.server_id, c.user, 2);
-      run("UPDATE channels SET name=?2,role_id=?3 WHERE id=?1", ch.id, channelName(d, ch.kind), channelRole(d, ch.server_id));
+      run("UPDATE channels SET name=?2,role_id=?3,category=?4 WHERE id=?1", ch.id, channelName(d, ch.kind), channelRole(d, ch.server_id), d.category === undefined ? ch.category : category(d.category));
       syncServer(ch.server_id);
     },
     "channel.delete"(c, d) {

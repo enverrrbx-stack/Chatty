@@ -313,7 +313,7 @@ const handlers = {
   server({ server }) {
     learn(server.members);
     servers.set(server.id, server);
-    if (current && !find(current)) open(null);
+    if (current && !find(current)) view === server.id ? show(server.id) : open(null);
     render();
     if ($("d-server").open && settingsFor === server.id) drawRoles();
     if (settingsSaved === server.id) redrawSettings();
@@ -1309,11 +1309,23 @@ let copying = null; // the Discord server that was found, and its template
 function resetCopy() {
   if (copying?.icon) URL.revokeObjectURL(copying.icon.url);
   copying = null;
-  $("copy-found").hidden = $("copy-more").hidden = true;
+  $("copy-found").hidden = $("copy-more").hidden = $("copy-less").hidden = true;
   $("copy-plan").replaceChildren();
   $("copy-go").textContent = "Find my server";
 }
-$("copy-open").onclick = () => { $("d-add").close(); openDialog("d-copy"); resetCopy(); };
+/** Opens the copy screen: for a new server, or to fill one that exists. */
+function copyDialog(into = null) {
+  openDialog("d-copy");
+  resetCopy();
+  $("copy-title").textContent = into ? `Bring channels into ${into.name}` : "Copy a Discord server";
+  $("copy-invite").hidden = copyForm.invite.disabled = Boolean(into);
+  if (!into) return copyForm.invite.focus();
+  copying = { into: into.id };
+  $("copy-more").hidden = false;
+  $("copy-go").textContent = "Copy channels";
+  copyForm.template.focus();
+}
+$("copy-open").onclick = () => { $("d-add").close(); copyDialog(); };
 
 async function findDiscordServer(form) {
   const invite = form.invite.value;
@@ -1330,7 +1342,7 @@ async function findDiscordServer(form) {
   copying = { guild, icon };
   $("copy-found").replaceChildren(icon ? h("img", { src: icon.url, alt: "" }) : h("span", {}, serverFace({ name: guild.name })),
     h("div", {}, h("strong", {}, guild.name), h("small", {}, people ? `${people.toLocaleString()} ${people === 1 ? "member" : "members"} on Discord` : "On Discord")));
-  $("copy-found").hidden = $("copy-more").hidden = false;
+  $("copy-found").hidden = $("copy-more").hidden = $("copy-less").hidden = false;
   $("copy-go").textContent = "Copy server";
   settle($("copy-found"));
   settle($("copy-more"), 0, 16);
@@ -1348,15 +1360,19 @@ async function readTemplate(form) {
   try {
     const template = await fromDiscord(`guilds/templates/${code}`, "That template link doesn't work. Check it, or make a new one.");
     if (copying !== mine || form.template.value.trim() !== link) return;
-    if (template.source_guild_id !== mine.guild.id) throw new Error("That template belongs to a different server than the invite.");
+    if (mine.guild && template.source_guild_id !== mine.guild.id) throw new Error("That template belongs to a different server than the invite.");
     mine.plan = planFrom(template.serialized_source_guild);
+    mine.from = template.serialized_source_guild.name;
     mine.link = link;
   } finally { if (copying === mine && !mine.plan) $("copy-plan").replaceChildren(); }
   const { roles, channels } = mine.plan;
   const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const locked = channels.filter((c) => c.role !== undefined).length;
+  const groups = [...new Set(channels.map((c) => c.category).filter(Boolean))];
   $("copy-plan").replaceChildren(
-    h("p", {}, h("strong", {}, `Ready to copy ${count(channels.length, "channel")} and ${count(roles.length, "role")}.`)),
+    h("p", {}, h("strong", {}, `Ready to copy ${groups.length} ${groups.length === 1 ? "category" : "categories"}, ${count(channels.length, "channel")} and ${count(roles.length, "role")}${mine.guild ? "" : ` from ${mine.from}`}.`)),
+    groups.length ? h("p", { class: "hint" }, groups.slice(0, 8).join(", ") + (groups.length > 8 ? ` and ${groups.length - 8} more` : "")) : "",
+    mine.into ? h("p", { class: "hint" }, "Channels you already have are kept. Starter channels and roles nobody has used are removed.") : "",
     locked ? h("p", { class: "hint" }, `${count(locked, "private channel")} will stay private, each open to one role. You can change that in the channel's settings.`) : "");
   settle($("copy-plan"));
 }
@@ -1373,15 +1389,25 @@ copyForm.template.oninput = () => {
     try { if (copying) await readTemplate(copyForm); } catch (problem) { if (copyForm.template.value === link) error.textContent = problem.message; }
   }, 400);
 };
+let nameOnly = false;
+$("copy-less").onclick = () => { copyForm.template.value = ""; nameOnly = true; copyForm.requestSubmit(); };
 onForm("copy", async (form) => {
-  const go = $("copy-go");
+  const go = $("copy-go"), less = nameOnly;
+  nameOnly = false;
   if (go.disabled) return;
   go.disabled = true;
   try {
     if (!copying) return await findDiscordServer(form);
+    if (!less && !form.template.value.trim()) { form.template.focus(); throw new Error("Paste your server's template link to copy its categories and channels."); }
     await readTemplate(form);
     const mine = copying;
-    if (!mine || (form.template.value.trim() && !mine.plan)) return;
+    if (!mine || (!less && !mine.plan)) return;
+    if (mine.into) {
+      const { server } = await ask("server.fill", { server: mine.into, ...mine.plan });
+      $("d-copy").close();
+      if (view !== server) show(server);
+      return toast("Your categories, channels and roles are here.");
+    }
     if (mine.icon) mine.icon.id ??= await upload(mine.icon);
     const fit = (value, max) => [...(value ?? "").trim()].slice(0, max).join("").trim();
     const { server } = await ask("server.copy", { name: fit(mine.guild.name, 50), description: fit(mine.guild.description, 200), icon: mine.icon?.id ?? "", ...mine.plan });
@@ -1619,6 +1645,7 @@ function toggleServerMenu() {
     item("add-person", "Invite people", () => inviteDialog(server.id)),
     p & (1 | 4 | 64) && item("gear", "Server settings", () => serverDialog(server.id)),
     p & 2 && item("plus", "Create channel", () => channelDialog(server, null, "text")),
+    p & OWNER && item("hash", "Copy channels from Discord", () => copyDialog(server)),
     item("pencil", "Edit your profile", editProfile),
     item("check", "Mark as read", () => {
       for (const c of server.channels) if (c.kind === "text" && (c.last_id > c.read_id || c.mentions)) {

@@ -202,12 +202,12 @@
 
 <dialog id="d-copy">
   <form method="dialog" data-do="copy">
-    <h2>Copy a Discord server</h2>
-    <label>Discord invite link <input name="invite" required maxlength="200" autocomplete="off" spellcheck="false" placeholder="discord.gg/…"></label>
+    <h2 id="copy-title">Copy a Discord server</h2>
+    <label id="copy-invite">Discord invite link <input name="invite" required maxlength="200" autocomplete="off" spellcheck="false" placeholder="discord.gg/…"></label>
     <div id="copy-found" hidden></div>
     <div id="copy-more" hidden>
-      <h3>Channels and roles</h3>
-      <p class="hint">An invite only shows a server's name and picture. To copy the rest, you need its template link, which you can make if you own or manage the server:</p>
+      <h3>Now get the channels</h3>
+      <p class="hint">Discord doesn't put categories, channels or roles in an invite. They're in your server's template link, which you can make if you own or manage the server:</p>
       <ol>
         <li>In Discord, open your server's settings.</li>
         <li>Choose Server Template and make a template.</li>
@@ -218,6 +218,7 @@
     </div>
     <p class="error" role="alert"></p>
     <div class="row"><button class="primary" id="copy-go">Find my server</button><button type="button" data-close>Cancel</button></div>
+    <button type="button" class="link" id="copy-less" hidden>I can't get the template. Copy just the name and picture.</button>
   </form>
 </dialog>
 

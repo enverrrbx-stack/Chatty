@@ -193,6 +193,32 @@
     <p class="error" role="alert"></p>
     <div class="row"><button class="primary">Create server</button><button type="button" data-close>Cancel</button></div>
   </form>
+  <div class="split">
+    <h2>Or bring one from Discord</h2>
+    <p class="hint">Copies its name, picture, channels and roles into a new server here.</p>
+    <button type="button" id="copy-open">Copy a Discord server</button>
+  </div>
+</dialog>
+
+<dialog id="d-copy">
+  <form method="dialog" data-do="copy">
+    <h2>Copy a Discord server</h2>
+    <label>Discord invite link <input name="invite" required maxlength="200" autocomplete="off" spellcheck="false" placeholder="discord.gg/…"></label>
+    <div id="copy-found" hidden></div>
+    <div id="copy-more" hidden>
+      <h3>Channels and roles</h3>
+      <p class="hint">An invite only shows a server's name and picture. To copy the rest, you need its template link, which you can make if you own or manage the server:</p>
+      <ol>
+        <li>In Discord, open your server's settings.</li>
+        <li>Choose Server Template and make a template.</li>
+        <li>Copy the link and paste it here.</li>
+      </ol>
+      <label>Server template link <input name="template" maxlength="200" autocomplete="off" spellcheck="false" placeholder="discord.new/…"></label>
+      <div id="copy-plan" aria-live="polite"></div>
+    </div>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="primary" id="copy-go">Find my server</button><button type="button" data-close>Cancel</button></div>
+  </form>
 </dialog>
 
 <dialog id="d-browse" class="wide">
@@ -245,6 +271,8 @@
       <select name="kind"><option value="text">Text</option><option value="voice">Voice and video</option></select>
     </label>
     <label>Who can see it <select name="role"></select></label>
+    <label>Category <input name="category" maxlength="40" autocomplete="off" list="categories" placeholder="None"></label>
+    <datalist id="categories"></datalist>
     <p class="error" role="alert"></p>
     <div class="row"><button class="primary">Save channel</button><button type="button" data-close>Cancel</button><button type="button" class="danger" id="channel-delete">Delete channel</button></div>
   </form>

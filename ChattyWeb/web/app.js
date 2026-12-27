@@ -499,6 +499,9 @@ function heading(title, label, onclick) {
   return h("div", { class: "heading" }, h("h2", {}, title), onclick && iconButton("plus", label, onclick));
 }
 
+/** The names of a server's categories, in the order they were made. */
+const categoriesOf = (server) => [...new Set([...server.channels].sort((a, b) => a.id - b.id).map((c) => c.category).filter(Boolean))];
+
 let treeOf; // which server the channel column last showed
 function renderTree() {
   drawTree();
@@ -535,19 +538,24 @@ function drawTree() {
 
   patch($("panel-top"), [h("button", { class: "server-name", "aria-haspopup": "menu", "aria-expanded": String(!$("server-menu").hidden), onclick: toggleServerMenu }, h("span", {}, server.name), icon("down"))]);
   const manage = server.perms & 2;
-  const channels = (kind) => server.channels.filter((c) => c.kind === kind).map((c) => [
+  const row = (c) => [
     h("div", { key: c.id, class: "channel-row" },
       h("button", {
         class: `channel${isUnread(c) ? " unread" : ""}`, "aria-current": String(c.id === current), onclick: () => open(c.id),
-      }, icon(c.role_id ? "lock" : kind === "text" ? "hash" : "speaker"), h("span", {}, c.name)),
+      }, icon(c.role_id ? "lock" : c.kind === "text" ? "hash" : "speaker"), h("span", {}, c.name)),
       mentionsIn([c]) > 0 && h("span", { class: "number" }, String(mentionsIn([c]))),
       manage && iconButton("gear", `Edit ${c.name}`, () => channelDialog(server, c))),
-    kind === "voice" && c.voice.map((v) => h("div", { key: `v${v.conn}`, class: "in-voice" }, face(v), h("span", {}, called(v)),
+    c.kind === "voice" && c.voice.map((v) => h("div", { key: `v${v.conn}`, class: "in-voice" }, face(v), h("span", {}, called(v)),
       v.video && icon("camera"), v.muted && icon("mic-off"))),
-  ]);
+  ];
+  const groups = categoriesOf(server);
+  const loose = (kind, title, label) => {
+    const list = server.channels.filter((c) => c.kind === kind && !c.category);
+    return groups.length && !list.length ? [] : [heading(title, label, manage ? () => channelDialog(server, null, kind) : null), list.map(row)];
+  };
   patch($("tree"), [glider($("tree")),
-    heading("Text channels", "New text channel", manage ? () => channelDialog(server, null, "text") : null), channels("text"),
-    heading("Voice channels", "New voice channel", manage ? () => channelDialog(server, null, "voice") : null), channels("voice")], true);
+    loose("text", "Text channels", "New text channel"), loose("voice", "Voice channels", "New voice channel"),
+    groups.map((name) => [heading(name, `New channel in ${name}`, manage ? () => channelDialog(server, null, "text", name) : null), server.channels.filter((c) => c.category === name).map(row)])], true);
 }
 
 function renderTop() {
@@ -1228,6 +1236,161 @@ onForm("create", async (form) => {
   $("d-add").close();
   enterServer(server);
 });
+// ---- copying a server from Discord ------------------------------------------
+// The page asks Discord itself, using only what Discord shows to anyone who has
+// the links: an invite gives the name and picture, a template gives the rest.
+
+async function fromDiscord(path, missing) {
+  let reply;
+  try {
+    reply = await fetch(`https://discord.com/api/v10/${path}`, { credentials: "omit", signal: AbortSignal.timeout(12000) });
+  } catch { throw new Error("Discord didn't answer. Check your connection and try again."); }
+  if (reply.status === 404) throw new Error(missing);
+  if (reply.status === 429) throw new Error("Discord is getting too many requests. Wait a minute and try again.");
+  if (!reply.ok) throw new Error("Discord couldn't answer that. Try again in a minute.");
+  return reply.json();
+}
+const TEMPLATE_LINK = /(?:discord\.new\/|discord(?:app)?\.com\/template\/)([\w-]+)/i;
+function discordCode(value, kind) {
+  const text = value.trim();
+  if (kind === "invite" && TEMPLATE_LINK.test(text)) throw new Error("That's a template link. Paste an invite first, then the template link in the next step.");
+  if (kind === "template" && /discord\.gg\/|\/invite\//i.test(text)) throw new Error("That's an invite. This box needs the template link, which starts with discord.new.");
+  const found = kind === "template" ? TEMPLATE_LINK.exec(text)?.[1] : /(?:discord\.gg\/|discord(?:app)?\.com\/invite\/)([\w-]+)/i.exec(text)?.[1];
+  const code = found ?? text;
+  if (!/^[\w-]{2,100}$/.test(code)) throw new Error(kind === "invite" ? "That doesn't look like a Discord invite. It should look like discord.gg/abc123." : "That doesn't look like a template link. It should look like discord.new/abc123.");
+  return code;
+}
+
+/** Turns a Discord template into the roles and channels Chatty should make. */
+function planFrom(guild) {
+  const ADMIN = 8n, CHANNELS = 16n, SERVER = 32n, SEE = 1024n, JOIN = 1048576n;
+  const cut = (value, max, fallback) => [...String(value ?? "").trim()].slice(0, max).join("").trim() || fallback;
+  const bits = (value) => BigInt(value ?? 0);
+  const everyone = guild.roles.find((r) => r.id === 0) ?? { id: 0, permissions: 0 };
+  const ranked = guild.roles.filter((r) => r !== everyone).reverse(); // Discord lists the lowest first
+  const roles = ranked.map((r) => {
+    const p = bits(r.permissions);
+    return {
+      name: cut(r.name, 30, "Role"), color: r.color ? `#${r.color.toString(16).padStart(6, "0")}` : "#5b7a99",
+      perms: p & ADMIN ? 3 : (p & SERVER ? 1 : 0) | (p & CHANNELS ? 2 : 0),
+    };
+  });
+  /** Whether a role could use a channel on Discord. */
+  const can = (channel, role, need) => {
+    let p = bits(everyone.permissions) | bits(role.permissions);
+    if (p & ADMIN) return true;
+    for (const r of new Set([everyone, role])) {
+      const rule = (channel.permission_overwrites ?? []).find((o) => o.id === r.id && Number(o.type) === 0);
+      if (rule) p = (p & ~bits(rule.deny)) | bits(rule.allow);
+    }
+    return (p & need) === need;
+  };
+  const order = (a, b) => a.position - b.position || a.id - b.id;
+  const groups = guild.channels.filter((c) => c.type === 4).sort(order);
+  const KINDS = { 0: "text", 5: "text", 15: "text", 16: "text", 2: "voice", 13: "voice" };
+  const usable = guild.channels.filter((c) => KINDS[c.type]).sort((a, b) => KINDS[a.type].localeCompare(KINDS[b.type]) || order(a, b));
+  let hidden = -1;
+  const channels = [null, ...groups].flatMap((group) => usable.filter((c) => (c.parent_id ?? null) === (group?.id ?? null)).map((c) => {
+    const kind = KINDS[c.type], need = kind === "voice" ? SEE | JOIN : SEE;
+    const made = { name: cut(c.name, 40, "channel"), kind, category: group ? cut(group.name, 40, "Channels") : "" };
+    if (can(c, everyone, need)) return made;
+    // Chatty limits a channel to one role, so use the lowest that could already get in.
+    let role = ranked.findLastIndex((r) => can(c, r, need));
+    if (role < 0) {
+      if (hidden < 0) hidden = roles.push({ name: "Private", color: "#5b7a99", perms: 0 }) - 1;
+      role = hidden;
+    }
+    return { ...made, role };
+  }));
+  return { roles, channels };
+}
+
+let copying = null; // the Discord server that was found, and its template
+function resetCopy() {
+  if (copying?.icon) URL.revokeObjectURL(copying.icon.url);
+  copying = null;
+  $("copy-found").hidden = $("copy-more").hidden = true;
+  $("copy-plan").replaceChildren();
+  $("copy-go").textContent = "Find my server";
+}
+$("copy-open").onclick = () => { $("d-add").close(); openDialog("d-copy"); resetCopy(); };
+
+async function findDiscordServer(form) {
+  const invite = form.invite.value;
+  const { guild, approximate_member_count: people } = await fromDiscord(`invites/${discordCode(invite, "invite")}?with_counts=true`, "That Discord invite doesn't work. It may have expired, so make a new one and try again.");
+  if (!guild) throw new Error("That invite is for a group chat, not a server.");
+  let icon = null;
+  if (/^\d+$/.test(guild.id) && /^(a_)?[0-9a-f]{32}$/.test(guild.icon ?? "")) {
+    try {
+      const reply = await fetch(`https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=256`, { credentials: "omit", signal: AbortSignal.timeout(12000) });
+      if (reply.ok) { icon = await shrink(await reply.blob(), 256, true); icon.url = URL.createObjectURL(icon.blob); }
+    } catch { /* it can still be copied without its picture */ }
+  }
+  if (form.invite.value !== invite) return; // changed while Discord was answering
+  copying = { guild, icon };
+  $("copy-found").replaceChildren(icon ? h("img", { src: icon.url, alt: "" }) : h("span", {}, serverFace({ name: guild.name })),
+    h("div", {}, h("strong", {}, guild.name), h("small", {}, people ? `${people.toLocaleString()} ${people === 1 ? "member" : "members"} on Discord` : "On Discord")));
+  $("copy-found").hidden = $("copy-more").hidden = false;
+  $("copy-go").textContent = "Copy server";
+  settle($("copy-found"));
+  settle($("copy-more"), 0, 16);
+  form.template.focus();
+}
+
+async function readTemplate(form) {
+  const link = form.template.value.trim(), mine = copying;
+  if (mine.link === link) return;
+  mine.plan = mine.link = null;
+  $("copy-plan").replaceChildren();
+  if (!link) return;
+  const code = discordCode(link, "template");
+  $("copy-plan").replaceChildren(h("p", { class: "hint" }, "Reading the template…"));
+  try {
+    const template = await fromDiscord(`guilds/templates/${code}`, "That template link doesn't work. Check it, or make a new one.");
+    if (copying !== mine || form.template.value.trim() !== link) return;
+    if (template.source_guild_id !== mine.guild.id) throw new Error("That template belongs to a different server than the invite.");
+    mine.plan = planFrom(template.serialized_source_guild);
+    mine.link = link;
+  } finally { if (copying === mine && !mine.plan) $("copy-plan").replaceChildren(); }
+  const { roles, channels } = mine.plan;
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const locked = channels.filter((c) => c.role !== undefined).length;
+  $("copy-plan").replaceChildren(
+    h("p", {}, h("strong", {}, `Ready to copy ${count(channels.length, "channel")} and ${count(roles.length, "role")}.`)),
+    locked ? h("p", { class: "hint" }, `${count(locked, "private channel")} will stay private, each open to one role. You can change that in the channel's settings.`) : "");
+  settle($("copy-plan"));
+}
+
+const copyForm = document.querySelector('[data-do="copy"]');
+copyForm.invite.oninput = () => { if (copying) resetCopy(); };
+let templateTimer;
+copyForm.template.oninput = () => {
+  const error = copyForm.querySelector(".error"), link = copyForm.template.value;
+  error.textContent = "";
+  clearTimeout(templateTimer);
+  if (link.trim() && !TEMPLATE_LINK.test(link)) return;
+  templateTimer = setTimeout(async () => { // once the person stops typing
+    try { if (copying) await readTemplate(copyForm); } catch (problem) { if (copyForm.template.value === link) error.textContent = problem.message; }
+  }, 400);
+};
+onForm("copy", async (form) => {
+  const go = $("copy-go");
+  if (go.disabled) return;
+  go.disabled = true;
+  try {
+    if (!copying) return await findDiscordServer(form);
+    await readTemplate(form);
+    const mine = copying;
+    if (!mine || (form.template.value.trim() && !mine.plan)) return;
+    if (mine.icon) mine.icon.id ??= await upload(mine.icon);
+    const fit = (value, max) => [...(value ?? "").trim()].slice(0, max).join("").trim();
+    const { server } = await ask("server.copy", { name: fit(mine.guild.name, 50), description: fit(mine.guild.description, 200), icon: mine.icon?.id ?? "", ...mine.plan });
+    $("d-copy").close();
+    enterServer(server);
+    toast("Your server is here. Invite your people from the server menu.");
+  } finally { go.disabled = false; }
+});
+
 onForm("dm", async (form) => {
   const names = form.names.value.split(",").map((n) => n.trim()).filter(Boolean);
   const { channel } = await ask("dm.open", { names });
@@ -1268,7 +1431,7 @@ async function useInviteFromLink() {
 }
 
 let channelEdit = null;
-function channelDialog(server, channel, kind = "text") {
+function channelDialog(server, channel, kind = "text", category = "") {
   channelEdit = { server: server.id, channel: channel?.id };
   const form = openDialog("d-channel").querySelector("form");
   $("channel-title").textContent = channel ? "Edit channel" : `New channel in ${server.name}`;
@@ -1277,6 +1440,8 @@ function channelDialog(server, channel, kind = "text") {
   form.role.replaceChildren(h("option", { value: "" }, "Everyone in the server"),
     ...server.roles.map((r) => h("option", { value: String(r.id) }, `Only ${r.name} and channel managers`)));
   form.kind.value = kind;
+  $("categories").replaceChildren(...categoriesOf(server).map((name) => h("option", { value: name })));
+  form.category.value = channel ? channel.category : category;
   if (channel) {
     form.name.value = channel.name;
     form.role.value = channel.role_id ?? "";
@@ -1284,8 +1449,8 @@ function channelDialog(server, channel, kind = "text") {
 }
 onForm("channel", async (form) => {
   const role = form.role.value ? Number(form.role.value) : null;
-  if (channelEdit.channel) await ask("channel.update", { channel: channelEdit.channel, name: form.name.value, role });
-  else await ask("channel.create", { server: channelEdit.server, name: form.name.value, kind: form.kind.value, role });
+  if (channelEdit.channel) await ask("channel.update", { channel: channelEdit.channel, name: form.name.value, role, category: form.category.value });
+  else await ask("channel.create", { server: channelEdit.server, name: form.name.value, kind: form.kind.value, role, category: form.category.value });
   $("d-channel").close();
 });
 $("channel-delete").onclick = async () => {
